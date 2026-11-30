@@ -1,4 +1,4 @@
-# Antigravity Patcher v1.5.1
+# Antigravity Patcher v1.5.2
 
 [Русский](#русский) | [English](#english)
 
