@@ -19,6 +19,7 @@ import re
 import select
 import subprocess
 import shutil
+import struct
 import sys
 import threading
 import time
@@ -2007,6 +2008,25 @@ class _WindowsDirWatcher:
                 self._threads[d] = t
                 t.start()
 
+    def _has_relevant_change(self, buf: ctypes.Array, bytes_returned: int) -> bool:
+        """Return True if any FILE_NOTIFY_INFORMATION entry targets a candidate binary."""
+        if bytes_returned <= 0:
+            return True
+        raw = bytes(buf[:bytes_returned])
+        offset = 0
+        while offset + 12 <= len(raw):
+            next_offset, _action, name_len = struct.unpack_from("<III", raw, offset)
+            name_start = offset + 12
+            name_end = name_start + name_len
+            if name_end <= len(raw):
+                rel_name = raw[name_start:name_end].decode("utf-16-le", errors="ignore")
+                if _is_candidate_filename(Path(rel_name).name):
+                    return True
+            if next_offset == 0:
+                break
+            offset += next_offset
+        return False
+
     def _watch_dir(self, directory: Path) -> None:
         kernel32 = ctypes.windll.kernel32
         FILE_LIST_DIRECTORY = 0x0001
@@ -2016,6 +2036,13 @@ class _WindowsDirWatcher:
         OPEN_EXISTING = 3
         FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
         NOTIFY_FLAGS = 0x00000001 | 0x00000008 | 0x00000010  # FILE_NAME | SIZE | LAST_WRITE
+
+        # ~/.gemini holds active runtime data (transcripts, logs, cache); watch only ~/.gemini itself
+        # non-recursively here since ~/.gemini/bin is already watched as its own directory.
+        try:
+            watch_subtree = directory.resolve() != (Path.home() / ".gemini").resolve()
+        except Exception:
+            watch_subtree = True
 
         h_dir = kernel32.CreateFileW(
             str(directory),
@@ -2036,7 +2063,7 @@ class _WindowsDirWatcher:
                     h_dir,
                     buf,
                     len(buf),
-                    True,
+                    watch_subtree,
                     NOTIFY_FLAGS,
                     ctypes.byref(bytes_returned),
                     None,
@@ -2045,7 +2072,7 @@ class _WindowsDirWatcher:
                 if not ok:
                     time.sleep(1.0)
                     continue
-                if bytes_returned.value > 0:
+                if self._has_relevant_change(buf, bytes_returned.value):
                     self.change_event.set()
         except Exception:
             pass
@@ -2209,6 +2236,14 @@ def run_watch_loop(root_path: Optional[Path] = None, foreground: bool = True) ->
     _watch_log(f"Watcher started (PID {os.getpid()}, backend={backend_name}).", echo=echo)
 
     locked_retries: Dict[Path, Tuple[float, float]] = {}  # path -> (next_try_ts, backoff_sec)
+    checked_cache: Dict[Path, Tuple[int, int, bool]] = {}  # path -> (mtime_ns, size, ag_active)
+
+    def _stat_sig(path: Path, ag_active: bool) -> Optional[Tuple[int, int, bool]]:
+        try:
+            st = path.stat()
+            return (getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)), st.st_size, ag_active)
+        except OSError:
+            return None
 
     def perform_pass(reason: str) -> None:
         ag_active = bool(get_current_env_var(ENV_VAR_AG))
@@ -2217,11 +2252,19 @@ def run_watch_loop(root_path: Optional[Path] = None, foreground: bool = True) ->
         now = time.time()
 
         for t in targets:
+            sig = _stat_sig(t, ag_active)
+            if sig is None:
+                checked_cache.pop(t, None)
+                continue
+            if checked_cache.get(t) == sig:
+                continue
+
             st = get_binary_status(t, ag_enabled=ag_active)
             if st.get("error"):
                 continue
             if st.get("is_patched"):
                 locked_retries.pop(t, None)
+                checked_cache[t] = sig
                 continue
 
             res = patch_file(t, unpatch=False, patch_proxy=ag_active, allow_kill=False)
@@ -2232,13 +2275,17 @@ def run_watch_loop(root_path: Optional[Path] = None, foreground: bool = True) ->
                 _watch_log(f"Binary locked ({t.name}); will retry in {int(next_backoff)}s.", echo=echo)
             elif res.error:
                 _watch_log(f"Patch error on {t}: {res.error}", echo=echo)
-            elif not res.already_patched:
+            else:
                 locked_retries.pop(t, None)
-                patched_names.append(t.name)
-                _watch_log(
-                    f"Auto-patched {t} ({reason}; region={res.region_replaced}, proxy={res.proxy_replaced}).",
-                    echo=echo,
-                )
+                new_sig = _stat_sig(t, ag_active)
+                if new_sig is not None:
+                    checked_cache[t] = new_sig
+                if not res.already_patched:
+                    patched_names.append(t.name)
+                    _watch_log(
+                        f"Auto-patched {t} ({reason}; region={res.region_replaced}, proxy={res.proxy_replaced}).",
+                        echo=echo,
+                    )
 
         if patched_names:
             summary = ", ".join(patched_names)
