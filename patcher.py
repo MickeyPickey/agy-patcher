@@ -10,8 +10,11 @@ Interactive Terminal UI (TUI) and CLI tool to:
 
 import argparse
 import ctypes
+import contextlib
+import functools
 import ctypes.util
 import datetime
+import hashlib
 import json
 import os
 import platform
@@ -728,12 +731,16 @@ def load_config() -> Dict[str, Any]:
         "auto_patch": False,
         "notifications": True,
         "custom_paths": {},
+        "patch_selections": {},
     }
     cfg_path = get_config_path()
     try:
         if cfg_path.is_file():
             raw = json.loads(cfg_path.read_text(encoding="utf-8"))
             if isinstance(raw, dict):
+                selections = raw.get("patch_selections", {})
+                if isinstance(selections, dict):
+                    defaults["patch_selections"] = {k: v for k, v in selections.items() if isinstance(k, str) and isinstance(v, dict)}
                 defaults["auto_patch"] = bool(raw.get("auto_patch", False))
                 defaults["notifications"] = bool(raw.get("notifications", True))
                 cp = raw.get("custom_paths", {})
@@ -1333,6 +1340,336 @@ class PatchResult:
         self.error: Optional[str] = None
 
 
+
+@contextlib.contextmanager
+def _target_lock(path: Path):
+    """Serialize patch writers across processes without locking the target itself."""
+    lock_dir = get_state_dir() / "locks"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    name = hashlib.sha256(os.path.normcase(str(path.resolve())).encode("utf-8")).hexdigest()
+    with (lock_dir / (name + ".lock")).open("a+b") as handle:
+        if is_windows():
+            import msvcrt
+            handle.seek(0, os.SEEK_END)
+            if handle.tell() == 0:
+                handle.write(b"0")
+                handle.flush()
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            yield
+        finally:
+            if is_windows():
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def _serialized_patch(func):
+    @functools.wraps(func)
+    def wrapped(path: Path, *args, **kwargs):
+        try:
+            with _target_lock(path):
+                return func(path, *args, **kwargs)
+        except OSError as exc:
+            result = PatchResult(path)
+            result.locked = True
+            result.error = f"Patch lock unavailable: {exc}"
+            return result
+    return wrapped
+
+
+# Machine-code signatures adapted from AvenCores Open AG Patcher,
+# https://github.com/trustybird/AvenCores-open-antigravity-patcher
+# commit b59258fbc2f4c397e3b752c5a9033b5185bd9641, GPL-3.0; see LICENSE.
+class Gate:
+    def __init__(self, sig, patched, fix, offset=0, desc=""):
+        self.sig = re.compile(sig, re.S)
+        self.patched = re.compile(patched, re.S)
+        self.fix = fix
+        self.offset = offset
+        self.desc = desc
+
+    def find(self, data):
+        """('patched'|'unpatched', [file offsets to write at]).
+        LookupError, если сигнатура отсутствует (неизвестный билд).
+        Несколько unpatched-вхождений допустимы — патчим все (Go может
+        компилировать одну функцию в нескольких экземплярах)."""
+        patched_offsets = [m.start() + self.offset for m in self.patched.finditer(data)]
+        if patched_offsets:
+            return ("patched", patched_offsets)
+        unpatched_offsets = [m.start() + self.offset for m in self.sig.finditer(data)]
+        if not unpatched_offsets:
+            raise LookupError("gate signature not found (unsupported version?)")
+        return ("unpatched", unpatched_offsets)
+
+
+    def resolve(self, data):
+        """(kind, [write-offsets], concrete-gate). The concrete gate carries the fix bytes
+        and label to apply — so a MultiGate can hand back the arch-matching sub-gate."""
+        kind, offsets = self.find(data)
+        return kind, offsets, self
+
+    def resolve_all(self, data):
+        """[(kind, [write-offsets], concrete-gate)] — из одного элемента для Gate."""
+        return [self.resolve(data)]
+
+
+class MultiGate:
+    """One logical gate whose machine code differs per CPU arch and per build
+    (the CLI eligibility check compiles to distinct instructions on amd64 vs
+    arm64, and Apple reshaped it again in 1.2.7), so it declares one Gate
+    signature per variant. Architectures never overlap, but one binary CAN
+    match several same-arch gates at once (arm64 1.2.7 has both the inline w2
+    check in the screen function and the w4 check inside the check helper) —
+    every unpatched match must be patched, otherwise the screen survives."""
+
+    def __init__(self, *gates, desc=""):
+        self.gates = gates
+        self.desc = desc
+
+    def resolve_all(self, data):
+        """All matching sub-gates as [(kind, [write-offsets], concrete-gate)].
+        LookupError, если ни одна сигнатура не подошла (неизвестный билд)."""
+        matches = []
+        err = None
+        for g in self.gates:
+            try:
+                matches.append(g.resolve(data))
+            except LookupError as e:
+                err = e
+        if not matches:
+            raise err or LookupError("no gate signature matched")
+        return matches
+
+
+# ---------------------------------------------------------------------------
+# Gate 1: CLI eligibility screen (единственный гейт начальной проверки).
+# x64:
+#   test rax,rax ; je eligible ; cmp byte[rax+8],0 ; jne eligible ; call failure_builder
+# Repeating the non-null test keeps ZF=0, so jne always selects eligible.
+# Сигнатура ограничена 16-байтным ядром проверки: хвост (call + register spills)
+# варьируется между сборками, поэтому в паттерн не включается.
+CLI_GATE_X64 = Gate(
+    rb"\x48\x85\xc0\x0f\x84....\x80\x78\x08\x00\x0f\x85....",
+    rb"\x48\x85\xc0\x0f\x84....\x48\x85\xc0\x90\x0f\x85....",
+    b"\x48\x85\xc0\x90",
+    offset=9,
+    desc="eligibility screen off (x64)",
+)
+# arm64:
+#   cbnz x1,error ; cbz x0,eligible ; ldrb w1,[x0,#8] ; tbnz w1,#0,eligible
+#   bl failure_builder + spills.
+# Loading 1 instead makes tbnz always select eligible.
+# Единый строгий гейт покрывает оба известных хвоста:
+#   - классика: x0/x1/x2 -> [sp,#0x90]/[sp,#0x60]/[sp,#0x80]
+#   - macOS-билд: x0/x1/x2/x3 -> [sp,#0x98]/[sp,#0x60]/[sp,#0x88]/[sp,#0x58]
+CLI_GATE_ARM64 = Gate(
+    rb"...\xb5...\xb4\x01\x20\x40\x39[\x01\x21\x41\x61\x81\xa1\xc1\xe1].[\x00-\x07]\x37"
+    rb"...[\x94-\x97](?:\xe0\x4b\x00\xf9\xe1\x33\x00\xf9\xe2\x43\x00\xf9"
+    rb"|\xe0\x4f\x00\xf9\xe1\x33\x00\xf9\xe2\x47\x00\xf9\xe3\x2f\x00\xf9)",
+    rb"...\xb5...\xb4\x21\x00\x80\x52[\x01\x21\x41\x61\x81\xa1\xc1\xe1].[\x00-\x07]\x37"
+    rb"...[\x94-\x97](?:\xe0\x4b\x00\xf9\xe1\x33\x00\xf9\xe2\x43\x00\xf9"
+    rb"|\xe0\x4f\x00\xf9\xe1\x33\x00\xf9\xe2\x47\x00\xf9\xe3\x2f\x00\xf9)",
+    b"\x21\x00\x80\x52",
+    offset=8,
+    desc="eligibility screen off (arm64)",
+)
+# arm64 (CLI 1.2.7+): проверка перекомпилирована — внешний cbnz исчез,
+# флаг читается в w4, а за tbnz идёт ldp вместо bl+spills:
+#   cbz x0,eligible ; ldrb w4,[x0,#8] ; tbnz w4,#0,eligible
+#   ldp x4,x5,[x0,#0x48] ...
+# mov w4,#1 заставляет существующий tbnz всегда выбирать ветку eligible.
+# Отдельный гейт: фикс зависит от регистра (w4, не w1), в один паттерн
+# со старым не объединяется. Сигнатура строгая: ровно одно вхождение
+# в linux/mac/windows arm64-билдрах 1.2.7 (проверено тестом test_cli_releases).
+CLI_GATE_ARM64_W4 = Gate(
+    rb"[\x00\x20\x40\x60\x80\xa0\xc0\xe0]..\xb4\x04\x20\x40\x39"
+    rb"[\x04\x24\x44\x64\x84\xa4\xc4\xe4].[\x00-\x07]\x37\x04\x94\x44\xa9",
+    rb"[\x00\x20\x40\x60\x80\xa0\xc0\xe0]..\xb4\x24\x00\x80\x52"
+    rb"[\x04\x24\x44\x64\x84\xa4\xc4\xe4].[\x00-\x07]\x37\x04\x94\x44\xa9",
+    b"\x24\x00\x80\x52",
+    offset=4,
+    desc="eligibility screen off (arm64, w4)",
+)
+# arm64 (CLI 1.2.7+, инлайн-проверка в функции экрана) — главный гейт экрана,
+# без него экран "Eligibility check failed:" выживает даже с пропатченным w4:
+#   cbnz x1,? ; cbz x0,eligible ; ldrb w2,[x0,#8] ; tbnz w2,#0,eligible
+#   bl check_helper ...
+# mov w2,#1 заставляет tbnz сразу уходить в eligible, не вызывая хелпер.
+# Сигнатура строгая: ровно одно вхождение в linux/mac/windows arm64 1.2.7.
+CLI_GATE_ARM64_W2 = Gate(
+    rb"[\x01\x21\x41\x61\x81\xa1\xc1\xe1]..\xb5[\x00\x20\x40\x60\x80\xa0\xc0\xe0]..\xb4"
+    rb"\x02\x20\x40\x39[\x02\x22\x42\x62\x82\xa2\xc2\xe2].[\x00-\x07]\x37...[\x94-\x97]",
+    rb"[\x01\x21\x41\x61\x81\xa1\xc1\xe1]..\xb5[\x00\x20\x40\x60\x80\xa0\xc0\xe0]..\xb4"
+    rb"\x22\x00\x80\x52[\x02\x22\x42\x62\x82\xa2\xc2\xe2].[\x00-\x07]\x37...[\x94-\x97]",
+    b"\x22\x00\x80\x52",
+    offset=8,
+    desc="eligibility screen off (arm64, w2)",
+)
+
+CLI_GATE = MultiGate(
+    CLI_GATE_X64,
+    CLI_GATE_ARM64,
+    CLI_GATE_ARM64_W2,
+    CLI_GATE_ARM64_W4,
+    desc="eligibility screen off",
+)
+
+ALL_GATES = [
+    (CLI_GATE, "eligibility screen off"),
+]
+
+
+
+MANAGER_GATE_X64 = Gate(
+    rb"\x80\x78\x08\x00\x74.\x48\x8b.\x24.\x48\x89.\x60",
+    rb"\xc6\x40\x08\x01\x90\x90\x48\x8b.\x24.\x48\x89.\x60",
+    b"\xc6\x40\x08\x01\x90\x90",
+    offset=0,
+    desc="hasValidAuth=true (x64)",
+)
+
+# arm64: force hasValidAuth and remove the token-attachment branch.
+#   ldrb w3,[x0,#8] ; tbz w3,#0,skip  ->  mov w3,#1 ; strb w3,[x0,#8]
+# The branch displacement spans the low byte, so accept every encoding that keeps
+# Rt=w3. Builds use either one or two setup instructions before the token stp.
+_ARM64_TBZ_W3_BIT0 = rb"[\x03\x23\x43\x63\x83\xa3\xc3\xe3]..\x36"
+_ARM64_TOKEN_SETUP = rb"(?:....){1,2}\x03\x10\x06\xa9"
+MANAGER_GATE_ARM64 = Gate(
+    rb"\x03\x20\x40\x39" + _ARM64_TBZ_W3_BIT0 + _ARM64_TOKEN_SETUP,
+    rb"\x23\x00\x80\x52\x03\x20\x00\x39" + _ARM64_TOKEN_SETUP,
+    b"\x23\x00\x80\x52\x03\x20\x00\x39",
+    offset=0,
+    desc="hasValidAuth=true (arm64)",
+)
+
+MANAGER_GATE = MultiGate(MANAGER_GATE_X64, MANAGER_GATE_ARM64, desc="hasValidAuth=true")
+
+
+def _machine_rules(category: str):
+    if category in (AppCategory.CLI, AppCategory.IDE):
+        return CLI_GATE.gates
+    if category == AppCategory.DESKTOP:
+        return MANAGER_GATE.gates
+    return []
+
+
+def _machine_journal(path: Path) -> Path:
+    key = hashlib.sha256(os.path.normcase(str(path.resolve())).encode("utf-8")).hexdigest()
+    return get_state_dir() / "machine-patches" / (key + ".json")
+
+
+def _machine_fingerprint(data: bytes, edits: list) -> str:
+    # Normalize independently managed string patches and the recorded machine bytes.
+    normalized = bytearray(data.replace(SIG_REGION_TO, SIG_REGION_FROM).replace(SIG_PROXY_TO, SIG_PROXY_FROM))
+    for edit in edits:
+        off = edit["offset"]
+        length = len(bytes.fromhex(edit["before"]))
+        if off < 0 or off + length > len(normalized):
+            raise ValueError("Invalid backup offset")
+        normalized[off:off + length] = b"\0" * length
+    return hashlib.sha256(normalized).hexdigest()
+
+
+def _machine_matches_safe(matches: list, category: str) -> bool:
+    if len(matches) == 1:
+        return True
+    # Recent ARM64 CLI builds may have both the inline and helper checks.
+    return (category in (AppCategory.CLI, AppCategory.IDE) and len(matches) == 2
+            and {id(g) for g, _ in matches} == {id(CLI_GATE_ARM64_W2), id(CLI_GATE_ARM64_W4)})
+
+
+def machine_patch_status(path: Path, category: str) -> str:
+    if sys.platform == "darwin":
+        return "Not supported on macOS (code signing)"
+    rules = _machine_rules(category)
+    if not rules:
+        return "Not supported"
+    try:
+        data = path.read_bytes()
+        original = sum(len(list(g.sig.finditer(data))) for g in rules)
+        patched = sum(len(list(g.patched.finditer(data))) for g in rules)
+        if original and patched:
+            return "Partial or ambiguous"
+        if patched:
+            return "Applied"
+        matches = [(g, m) for g in rules for m in g.sig.finditer(data)]
+        if _machine_matches_safe(matches, category):
+            return "Available"
+        if original > 0:
+            return "Ambiguous"
+        return "Unsupported build"
+    except OSError as exc:
+        return f"Error: {exc}"
+
+
+@_serialized_patch
+def patch_machine(path: Path, category: str, revert: bool = False) -> PatchResult:
+    """Apply a recognized machine-code patch, or restore its verified bytes."""
+    result = PatchResult(path)
+    journal = _machine_journal(path)
+    try:
+        if sys.platform == "darwin":
+            raise ValueError("Machine patch is not supported on macOS (code signing)")
+        data = path.read_bytes()
+        if revert:
+            if not journal.is_file():
+                raise ValueError("No machine patch backup for this file")
+            backup = json.loads(journal.read_text(encoding="utf-8"))
+            edits = backup["edits"]
+            if backup["fingerprint"] != _machine_fingerprint(data, edits):
+                raise ValueError("File changed since the machine patch; refusing to restore")
+            new_data = bytearray(data)
+            for edit in edits:
+                off = edit["offset"]
+                before = bytes.fromhex(edit["before"])
+                after = bytes.fromhex(edit["after"])
+                if data[off:off + len(after)] != after:
+                    raise ValueError("Patched bytes differ from the backup")
+                new_data[off:off + len(after)] = before
+        else:
+            rules = _machine_rules(category)
+            if not rules:
+                raise ValueError("Machine patch is not supported for this client")
+            originals = [(g, m) for g in rules for m in g.sig.finditer(data)]
+            patched = [(g, m) for g in rules for m in g.patched.finditer(data)]
+            if patched and not originals:
+                result.already_patched = True
+                return result
+            if patched or not _machine_matches_safe(originals, category):
+                raise ValueError("Machine signature not found or ambiguous")
+            edits = []
+            new_data = bytearray(data)
+            for gate, match in originals:
+                off = match.start() + gate.offset
+                before = data[off:off + len(gate.fix)]
+                edits.append({"offset": off, "before": before.hex(), "after": gate.fix.hex()})
+                new_data[off:off + len(gate.fix)] = gate.fix
+            backup = {"fingerprint": _machine_fingerprint(data, edits), "edits": edits}
+            journal.parent.mkdir(parents=True, exist_ok=True)
+            journal_tmp = journal.with_suffix(f".{os.getpid()}.tmp")
+            journal_tmp.write_text(json.dumps(backup), encoding="utf-8")
+            os.replace(journal_tmp, journal)
+        tmp = path.with_suffix(f".{os.getpid()}.machine.tmp")
+        try:
+            tmp.write_bytes(new_data)
+            if not is_windows():
+                tmp.chmod(path.stat().st_mode)
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+        if revert:
+            journal.unlink()
+    except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+        result.error = str(exc)
+    return result
+
+
 def detect_proxy_variable(data: bytes) -> Tuple[Optional[bytes], str]:
     """
     Detect the proxy variable name configured in the binary.
@@ -1367,13 +1704,15 @@ def detect_proxy_variable(data: bytes) -> Tuple[Optional[bytes], str]:
     return None, "unknown"
 
 
+@_serialized_patch
 def patch_file(
     path: Path,
     unpatch: bool = False,
     patch_proxy: bool = False,
     proxy_only: bool = False,
     progress_cb: Optional[Callable[[str], None]] = None,
-    allow_kill: bool = True
+    allow_kill: bool = True,
+    region_only: bool = False,
 ) -> PatchResult:
     """Perform in-place byte replacement on a binary file."""
     res = PatchResult(path)
@@ -1416,7 +1755,9 @@ def patch_file(
     want_ag_proxy = (not unpatch) and patch_proxy
     proxy_sig, proxy_kind = detect_proxy_variable(new_data)
 
-    if not want_ag_proxy:
+    if region_only:
+        pass
+    elif not want_ag_proxy:
         # Revert proxy back to stock 'https_proxy'
         if proxy_kind in ("ours", "foreign") and proxy_sig:
             prx_count = new_data.count(proxy_sig)
@@ -1437,6 +1778,9 @@ def patch_file(
 
     # Check if any modifications were made
     if res.region_replaced == 0 and res.proxy_replaced == 0:
+        if region_only and ((SIG_REGION_FROM if unpatch else SIG_REGION_TO) in data):
+            res.already_patched = True
+            return res
         if proxy_only:
             expected_prx = SIG_PROXY_TO if want_ag_proxy else SIG_PROXY_FROM
             if expected_prx in data:
@@ -2236,7 +2580,8 @@ def run_watch_loop(root_path: Optional[Path] = None, foreground: bool = True) ->
     _watch_log(f"Watcher started (PID {os.getpid()}, backend={backend_name}).", echo=echo)
 
     locked_retries: Dict[Path, Tuple[float, float]] = {}  # path -> (next_try_ts, backoff_sec)
-    checked_cache: Dict[Path, Tuple[int, int, bool]] = {}  # path -> (mtime_ns, size, ag_active)
+    checked_cache: Dict[Path, Tuple[int, int, bool]] = {}
+    last_selections = [None]  # path -> (mtime_ns, size, ag_active)
 
     def _stat_sig(path: Path, ag_active: bool) -> Optional[Tuple[int, int, bool]]:
         try:
@@ -2247,6 +2592,10 @@ def run_watch_loop(root_path: Optional[Path] = None, foreground: bool = True) ->
 
     def perform_pass(reason: str) -> None:
         ag_active = bool(get_current_env_var(ENV_VAR_AG))
+        current_selections = load_config().get("patch_selections", {})
+        if current_selections != last_selections[0]:
+            checked_cache.clear()
+            last_selections[0] = current_selections
         targets = _collect_all_watch_targets(root_path)
         patched_names: List[str] = []
         now = time.time()
@@ -2259,33 +2608,32 @@ def run_watch_loop(root_path: Optional[Path] = None, foreground: bool = True) ->
             if checked_cache.get(t) == sig:
                 continue
 
-            st = get_binary_status(t, ag_enabled=ag_active)
-            if st.get("error"):
-                continue
-            if st.get("is_patched"):
-                locked_retries.pop(t, None)
-                checked_cache[t] = sig
-                continue
-
-            res = patch_file(t, unpatch=False, patch_proxy=ag_active, allow_kill=False)
-            if res.locked:
-                _, prev_backoff = locked_retries.get(t, (0.0, 1.0))
-                next_backoff = min(30.0, prev_backoff * 2.0)
-                locked_retries[t] = (now + next_backoff, next_backoff)
-                _watch_log(f"Binary locked ({t.name}); will retry in {int(next_backoff)}s.", echo=echo)
-            elif res.error:
-                _watch_log(f"Patch error on {t}: {res.error}", echo=echo)
+            cfg = load_config()
+            selection = cfg.get("patch_selections", {}).get(classify_binary(t), {})
+            region = bool(selection.get("region", True))
+            proxy = bool(selection.get("proxy", ag_active)) and ag_active
+            results = []
+            if region:
+                results.append(patch_file(t, region_only=True, allow_kill=False))
+            if proxy:
+                results.append(patch_file(t, patch_proxy=True, proxy_only=True, allow_kill=False))
+            if selection.get("machine", False):
+                results.append(patch_machine(t, classify_binary(t)))
+            errors = [r for r in results if r.error]
+            if errors:
+                if any(r.locked for r in errors):
+                    _, prev_backoff = locked_retries.get(t, (0.0, 1.0))
+                    next_backoff = min(30.0, prev_backoff * 2.0)
+                    locked_retries[t] = (now + next_backoff, next_backoff)
+                _watch_log(f"Patch error on {t}: {'; '.join(r.error for r in errors if r.error)}", echo=echo)
             else:
                 locked_retries.pop(t, None)
                 new_sig = _stat_sig(t, ag_active)
                 if new_sig is not None:
                     checked_cache[t] = new_sig
-                if not res.already_patched:
+                if any(not r.already_patched for r in results):
                     patched_names.append(t.name)
-                    _watch_log(
-                        f"Auto-patched {t} ({reason}; region={res.region_replaced}, proxy={res.proxy_replaced}).",
-                        echo=echo,
-                    )
+                    _watch_log(f"Auto-patched {t} ({reason}).", echo=echo)
 
         if patched_names:
             summary = ", ".join(patched_names)
@@ -2376,16 +2724,6 @@ class AppState:
             if targets:
                 t = targets[0]
                 st = get_binary_status(t, ag_enabled=ag_active, progress_cb=progress_cb)
-                if sync_proxy and not st.get("error"):
-                    # Keep binary proxy signature synced with AGY_U_PROXY state:
-                    # - If AGY_U_PROXY is disabled, Prx must not remain patched to AGY_U_PROXY.
-                    # - If AGY_U_PROXY is enabled and binary is region-patched, apply Prx patch.
-                    if not ag_active and st.get("has_prx_mod"):
-                        patch_file(t, patch_proxy=False, proxy_only=True, progress_cb=progress_cb)
-                        st = get_binary_status(t, ag_enabled=ag_active, progress_cb=progress_cb)
-                    elif ag_active and st.get("has_reg_mod") and not st.get("has_prx_mod"):
-                        patch_file(t, patch_proxy=True, proxy_only=True, progress_cb=progress_cb)
-                        st = get_binary_status(t, ag_enabled=ag_active, progress_cb=progress_cb)
                 self.apps[cat] = {"target": t, "status": st, "scanning": False}
             else:
                 self.apps[cat] = {"target": None, "status": None, "scanning": False}
@@ -2577,6 +2915,65 @@ def run_interactive_tui(root_path: Optional[Path] = None):
             render_frame(f"  {badge} {done_msg}")
             time.sleep(0.4)
 
+    def run_app_patch_menu(category: str, target: Path) -> None:
+        """Edit a client's patch selection and explicitly apply or revert it."""
+        cfg = load_config()
+        selections = cfg.setdefault("patch_selections", {})
+        entry = selections.setdefault(category, {})
+        position = 0
+        message = ""
+        while True:
+            enabled = bool(entry.get("proxy", bool(state.ag_env)))
+            region = bool(entry.get("region", True))
+            machine = bool(entry.get("machine", False))
+            st = get_binary_status(target, ag_enabled=bool(state.ag_env))
+            lines = [
+                f"Antigravity Patcher - {category}", str(target), "",
+                f"[{'x' if region else ' '}] Region patch  {'Applied' if st.get('has_reg_mod') else 'Not applied'}",
+                f"[{'x' if machine else ' '}] Machine-code patch  {machine_patch_status(target, category)}",
+                f"[{'x' if enabled and state.ag_env else '-' if not state.ag_env else ' '}] Use {ENV_VAR_AG}  {'Applied' if st.get('has_prx_mod') else 'Not applied'}",
+                "Apply selected", "Revert selected", "Back",
+            ]
+            move_cursor_home()
+            sys.stdout.write("\n".join(line + "\033[K" for line in lines[:3]) + "\n" + "\n".join(("> " if i == position else "  ") + line + "\033[K" for i, line in enumerate(lines[3:])) + "\n" + message + "\033[K\n\033[J")
+            sys.stdout.flush()
+            key = reader.read_key()
+            if key == "UP":
+                position = (position - 1) % 6
+            elif key == "DOWN":
+                position = (position + 1) % 6
+            elif key == "QUIT":
+                return
+            elif key in ("SPACE", "ENTER"):
+                if position == 0:
+                    entry["region"] = not region
+                    message = "Selection saved." if save_config(cfg) else "Failed to save selection."
+                elif position == 1:
+                    entry["machine"] = not machine
+                    message = "Selection saved." if save_config(cfg) else "Failed to save selection."
+                elif position == 2:
+                    if not state.ag_env:
+                        message = "Set a proxy address first."
+                    else:
+                        entry["proxy"] = not enabled
+                        message = "Selection saved." if save_config(cfg) else "Failed to save selection."
+                elif position == 5:
+                    return
+                else:
+                    results = []
+                    revert = position == 4
+                    if region:
+                        results.append(patch_file(target, unpatch=revert, region_only=True))
+                    if enabled and (state.ag_env or revert):
+                        results.append(patch_file(target, unpatch=revert, patch_proxy=not revert, proxy_only=True))
+                    if machine:
+                        results.append(patch_machine(target, category, revert=revert))
+                    errors = [r.error for r in results if r.error]
+                    message = "; ".join(errors) if errors else ("Selected patches reverted." if revert else "Selected patches applied.")
+                    if not results:
+                        message = "No patches selected."
+                    state.refresh(sync_proxy=False)
+
     # Switch to alternate screen buffer and immediately render frame while scanning
     enter_alternate_screen()
 
@@ -2606,30 +3003,21 @@ def run_interactive_tui(root_path: Optional[Path] = None):
                 t = curr["type"]
 
                 if t == "proxy_ag":
-                    if state.ag_env:
-                        def _disable_ag(cb: Callable[[str], None]) -> Tuple[bool, str]:
-                            ok = set_env_var(ENV_VAR_AG, None, progress_cb=cb)
-                            state.refresh(progress_cb=cb)
-                            return (ok, f"Disabled {ENV_VAR_AG} and reverted Prx patch." if ok else f"Failed to disable {ENV_VAR_AG}.")
-                        run_with_spinner(f"Disabling {ENV_VAR_AG}...", _disable_ag)
-                    else:
-                        reader.flush()
-                        set_cursor_visible(True)
-                        print(f"\nEnter proxy address for {ENV_VAR_AG} [default: {state.ag_saved_url}]: ", end="", flush=True)
-                        target_url: Optional[str] = None
-                        try:
-                            val = input().strip()
-                            target_url = val if val else state.ag_saved_url
-                        except Exception:
-                            pass
-                        set_cursor_visible(False)
-                        clear_screen()
-                        if target_url:
-                            def _enable_ag(cb: Callable[[str], None]) -> Tuple[bool, str]:
-                                ok = set_env_var(ENV_VAR_AG, target_url, progress_cb=cb)
-                                state.refresh(progress_cb=cb)
-                                return (ok, f"Set {ENV_VAR_AG} = {target_url}" if ok else f"Failed to set {ENV_VAR_AG}.")
-                            run_with_spinner(f"Setting {ENV_VAR_AG}...", _enable_ag)
+                    reader.flush()
+                    set_cursor_visible(True)
+                    print(f"\nEnter {ENV_VAR_AG} address (blank clears it): ", end="", flush=True)
+                    try:
+                        target_url = input().strip()
+                    except (EOFError, KeyboardInterrupt):
+                        target_url = None
+                    set_cursor_visible(False)
+                    clear_screen()
+                    if target_url is not None:
+                        def _set_ag(cb: Callable[[str], None]) -> Tuple[bool, str]:
+                            ok = set_env_var(ENV_VAR_AG, target_url or None, progress_cb=cb)
+                            state.refresh(progress_cb=cb, sync_proxy=False)
+                            return ok, ("Proxy address updated." if ok else "Failed to update proxy address.")
+                        run_with_spinner("Updating proxy address...", _set_ag)
 
                 elif t == "proxy_https":
                     if state.https_env:
@@ -2675,26 +3063,7 @@ def run_interactive_tui(root_path: Optional[Path] = None):
                     cat = curr["category"]
                     app_data = state.apps.get(cat)
                     if app_data and app_data["target"]:
-                        target = app_data["target"]
-                        st = app_data["status"]
-                        target_unpatch = st["is_patched"] if st else False
-                        verb = "Reverting" if target_unpatch else "Patching"
-
-                        def _toggle_app(cb: Callable[[str], None]) -> Tuple[bool, str]:
-                            res = patch_file(
-                                target,
-                                unpatch=target_unpatch,
-                                patch_proxy=bool(state.ag_env),
-                                progress_cb=cb
-                            )
-                            cb(f"Verifying {target.name}...")
-                            state.refresh(progress_cb=cb)
-                            if res.error:
-                                return (False, f"{target.name}: {res.error}")
-                            done_verb = "Reverted" if target_unpatch else "Patched"
-                            return (True, f"{done_verb} {target.name} (reg:{res.region_replaced}, prx:{res.proxy_replaced})")
-
-                        run_with_spinner(f"{verb} {target.name}...", _toggle_app)
+                        run_app_patch_menu(cat, app_data["target"])
                     else:
                         # Prompt user for custom path if not found
                         reader.flush()
@@ -2727,17 +3096,8 @@ def run_interactive_tui(root_path: Optional[Path] = None):
                                 cfg_cp = load_config()
                                 cfg_cp.setdefault("custom_paths", {})[cat] = str(candidate)
                                 save_config(cfg_cp)
-                                res = patch_file(
-                                    candidate,
-                                    unpatch=False,
-                                    patch_proxy=bool(state.ag_env),
-                                    progress_cb=cb
-                                )
-                                cb(f"Verifying {candidate.name}...")
-                                state.refresh(progress_cb=cb)
-                                if res.error:
-                                    return (False, f"{candidate.name}: {res.error}")
-                                return (True, f"Patched {candidate.name}")
+                                state.refresh(progress_cb=cb, sync_proxy=False)
+                                return (True, f"Found {candidate.name}. Open the application to select patches.")
 
                             run_with_spinner("Locating custom binary...", _custom_patch)
 
@@ -2768,49 +3128,30 @@ def run_interactive_tui(root_path: Optional[Path] = None):
                         return ok, (f"Watch notifications {state_str}." if ok else "Failed to save notification setting.")
                     run_with_spinner("Updating notification setting...", _toggle_notify)
 
-                elif t == "patch_all":
-                    all_targets = [v["target"] for v in state.apps.values() if v and v["target"]]
-                    if not all_targets:
-                        run_with_spinner("Checking targets...", lambda cb: (False, "No detected binaries to patch."))
-                    else:
-                        def _patch_all(cb: Callable[[str], None]) -> Tuple[bool, str]:
-                            ok_count = 0
-                            for idx_t, target in enumerate(all_targets, 1):
-                                res = patch_file(
-                                    target,
-                                    unpatch=False,
-                                    patch_proxy=bool(state.ag_env),
-                                    progress_cb=lambda msg, i=idx_t, n=len(all_targets): cb(f"[{i}/{n}] {msg}")
-                                )
-                                if not res.error:
-                                    ok_count += 1
-                            cb("Verifying all binaries...")
-                            state.refresh(progress_cb=cb)
-                            return (ok_count == len(all_targets), f"Patched {ok_count}/{len(all_targets)} binaries.")
-
-                        run_with_spinner("Patching all detected applications...", _patch_all)
-
-                elif t == "revert_all":
-                    all_targets = [v["target"] for v in state.apps.values() if v and v["target"]]
-                    if not all_targets:
-                        run_with_spinner("Checking targets...", lambda cb: (False, "No detected binaries to revert."))
-                    else:
-                        def _revert_all(cb: Callable[[str], None]) -> Tuple[bool, str]:
-                            ok_count = 0
-                            for idx_t, target in enumerate(all_targets, 1):
-                                res = patch_file(
-                                    target,
-                                    unpatch=True,
-                                    patch_proxy=False,
-                                    progress_cb=lambda msg, i=idx_t, n=len(all_targets): cb(f"[{i}/{n}] {msg}")
-                                )
-                                if not res.error:
-                                    ok_count += 1
-                            cb("Verifying all binaries...")
-                            state.refresh(progress_cb=cb)
-                            return (ok_count == len(all_targets), f"Reverted {ok_count}/{len(all_targets)} binaries.")
-
-                        run_with_spinner("Reverting all detected applications...", _revert_all)
+                elif t in ("patch_all", "revert_all"):
+                    def _bulk(cb: Callable[[str], None]) -> Tuple[bool, str]:
+                        cfg_bulk = load_config()
+                        results = []
+                        seen = set()
+                        revert = t == "revert_all"
+                        for cat, info in state.apps.items():
+                            target = info.get("target")
+                            if not target or target in seen:
+                                continue
+                            seen.add(target)
+                            selection = cfg_bulk.get("patch_selections", {}).get(cat, {})
+                            if selection.get("region", True):
+                                results.append(patch_file(target, unpatch=revert, region_only=True, progress_cb=cb))
+                            if (state.ag_env or revert) and selection.get("proxy", bool(state.ag_env)):
+                                results.append(patch_file(target, unpatch=revert, patch_proxy=not revert, proxy_only=True, progress_cb=cb))
+                            if selection.get("machine", False):
+                                results.append(patch_machine(target, cat, revert=revert))
+                        state.refresh(progress_cb=cb, sync_proxy=False)
+                        errors = [r.error for r in results if r.error]
+                        if not results:
+                            return False, "No selected patches found."
+                        return not errors, ("; ".join(errors) if errors else f"Processed {len(results)} selected patches.")
+                    run_with_spinner("Processing selected patches...", _bulk)
 
                 elif t == "refresh":
                     run_with_spinner(
@@ -2901,6 +3242,10 @@ def main():
         help="Revert patches for selected target"
     )
     parser.add_argument(
+        "--patches", nargs="+", choices=["region", "proxy", "machine"],
+        help="Explicit patch selection (requires --patch or --unpatch)",
+    )
+    parser.add_argument(
         "--no-env",
         action="store_true",
         help="Do not modify environment variables"
@@ -2970,6 +3315,8 @@ def main():
     )
 
     args = parser.parse_args()
+    if args.patches and not (args.patch or args.unpatch):
+        parser.error("--patches requires --patch or --unpatch")
 
     # Clean up lingering .old file on Windows from previous updates
     if is_windows():
@@ -3189,7 +3536,28 @@ def main():
 
     for t in selected_targets:
         sp = CliSpinner(f"{action_text} {t.name}...").start()
-        res = patch_file(t, unpatch=args.unpatch, patch_proxy=ag_active, progress_cb=sp.update)
+        if args.patches:
+            outcomes = []
+            if "region" in args.patches:
+                outcomes.append(patch_file(t, unpatch=args.unpatch, region_only=True, progress_cb=sp.update))
+            if "proxy" in args.patches:
+                if not ag_active and not args.unpatch:
+                    failure = PatchResult(t)
+                    failure.error = "Set AGY_U_PROXY before applying the proxy patch"
+                    outcomes.append(failure)
+                else:
+                    outcomes.append(patch_file(t, unpatch=args.unpatch, patch_proxy=not args.unpatch, proxy_only=True, progress_cb=sp.update))
+            if "machine" in args.patches:
+                category = {"cli": AppCategory.CLI, "ide": AppCategory.IDE, "desktop": AppCategory.DESKTOP}.get(args.target, classify_binary(t))
+                outcomes.append(patch_machine(t, category, revert=args.unpatch))
+            failures = [r.error for r in outcomes if r.error]
+            res = next((r for r in outcomes if r.error), outcomes[0])
+            if failures:
+                res.error = "; ".join(failures)
+            elif any(not r.already_patched for r in outcomes):
+                res.already_patched = False
+        else:
+            res = patch_file(t, unpatch=args.unpatch, patch_proxy=ag_active, progress_cb=sp.update)
         sp.finish(
             f"{t.name}: {'Failed' if res.error else 'Done'}",
             ok=(res.error is None)

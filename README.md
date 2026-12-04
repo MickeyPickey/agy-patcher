@@ -91,3 +91,16 @@ agy-patcher --watch-log      # Show watchdog status and recent log
 agy-patcher --update         # Update agy-patcher
 agy-patcher --uninstall      # Uninstall completely
 ```
+
+## Additional machine-code patches
+
+The application menu provides independent region, proxy, and optional machine-code selections. The machine-code patch is disabled by default and supports only recognized binary signatures. An unsupported or ambiguous signature is left unchanged. To explicitly select patches from the CLI, use, for example:
+
+```bash
+agy-patcher --patch --target cli --patches region machine
+agy-patcher --unpatch --target cli --patches machine
+```
+
+Machine-code rollback requires the matching local patch journal in the patcher's state directory; do not delete it while the patch is active.
+
+Machine-code signatures are adapted from [AvenCores Open AG Patcher](https://github.com/trustybird/AvenCores-open-antigravity-patcher) at commit `b59258fbc2f4c397e3b752c5a9033b5185bd9641`. This project is distributed under [GPL-3.0](LICENSE).
