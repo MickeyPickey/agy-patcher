@@ -35,7 +35,7 @@ if hasattr(sys.stdout, "reconfigure"):
 if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8")
 
-__version__ = "1.5.2"
+__version__ = "1.6.1"
 
 # Byte signatures (Exact length match is mandatory)
 SIG_REGION_FROM = b"ineligible"   # 10 bytes
@@ -856,14 +856,20 @@ def parse_version(v: str) -> Tuple[int, ...]:
 
 
 def fetch_remote_info() -> Tuple[Optional[str], Optional[str]]:
-    """Fetch remote version and script content from GitHub repository."""
-    url = f"https://raw.githubusercontent.com/{GITHUB_REPO}/{GITHUB_BRANCH}/patcher.py?cb={int(time.time())}"
+    """Fetch the script belonging to the latest published GitHub release."""
     try:
+        api = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+        req = urllib.request.Request(api, headers={"User-Agent": "agy-patcher"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            tag = json.load(resp).get("tag_name", "")
+        if not re.fullmatch(r"v\d+\.\d+\.\d+", tag):
+            return None, None
+        url = f"https://raw.githubusercontent.com/{GITHUB_REPO}/{tag}/patcher.py?cb={int(time.time())}"
         req = urllib.request.Request(url, headers={"User-Agent": "agy-patcher"})
         with urllib.request.urlopen(req, timeout=10) as resp:
             content = resp.read().decode("utf-8", errors="replace")
             m = re.search(r'__version__\s*=\s*["\']([^"\']+)["\']', content)
-            if m:
+            if m and m.group(1) == tag[1:]:
                 return m.group(1), content
     except Exception:
         pass
@@ -903,14 +909,8 @@ def self_update() -> bool:
             f"https://github.com/{GITHUB_REPO}/releases/latest/download/agy-patcher.exe",
             f"https://github.com/{GITHUB_REPO}/releases/latest/download/antigravity-patcher.exe",
         ]
-        old_exe = exe_path.with_name(f"{exe_path.name}.old")
+        old_exe = exe_path.with_name(f"{exe_path.name}.{os.getpid()}.{time.time_ns()}.old")
         tmp_exe = exe_path.with_name(f"{exe_path.name}.new")
-
-        if old_exe.exists():
-            try:
-                old_exe.unlink()
-            except Exception:
-                pass
 
         downloaded = False
         for u in urls:
@@ -921,8 +921,13 @@ def self_update() -> bool:
                     if len(data) > 100000:
                         tmp_exe.write_bytes(data)
                         if exe_path.exists():
-                            os.rename(exe_path, old_exe)
-                        os.rename(tmp_exe, exe_path)
+                            os.replace(exe_path, old_exe)
+                        try:
+                            os.replace(tmp_exe, exe_path)
+                        except OSError:
+                            if old_exe.exists() and not exe_path.exists():
+                                os.replace(old_exe, exe_path)
+                            raise
                         downloaded = True
                         break
             except Exception:

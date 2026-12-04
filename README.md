@@ -26,6 +26,8 @@ curl -fsSL https://raw.githubusercontent.com/MickeyPickey/agy-patcher/main/run.s
 
 ### 2. Быстрая настройка в меню (TUI)
 
+Локальный `patch.bat` запускает расположенный рядом `patcher.py`, если установлен Python; `patch.sh` запускает его через Python 3. Установленная команда проверяет последний опубликованный релиз и использует сохранённую копию при отсутствии сети. В Windows при отсутствии Python используется EXE из релиза.
+
 Навигация: `↑`/`↓`, переключить: `Space`/`Enter`, выход: `Q`.
 
 1. **Прокси (если нет VPN в TUN-режиме):** включите `AGY_U_PROXY` (для бекенда) и при необходимости `HTTPS_PROXY` (для входа и UI).
@@ -70,6 +72,8 @@ curl -fsSL https://raw.githubusercontent.com/MickeyPickey/agy-patcher/main/run.s
 ```
 
 ### 2. Quick Setup (TUI)
+
+The local `patch.bat` runs the adjacent `patcher.py` when Python is available; `patch.sh` runs it using Python 3. The installed command checks the latest published release and uses its cached copy when offline. On Windows, the release executable is used if Python is unavailable.
 
 Controls: `↑`/`↓` navigate, `Space`/`Enter` toggle, `Q` quit.
 

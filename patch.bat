@@ -3,12 +3,21 @@ chcp 65001 >nul
 setlocal
 cd /d "%~dp0"
 
-if exist "%~dp0agy-patcher.exe" (
-    "%~dp0agy-patcher.exe" %*
-) else if exist "%~dp0antigravity-patcher.exe" (
-    "%~dp0antigravity-patcher.exe" %*
+python --version >nul 2>nul
+if not errorlevel 1 (
+    python "%~dp0patcher.py" %*
 ) else (
-    python patcher.py %*
+    py -3 --version >nul 2>nul
+    if not errorlevel 1 (
+        py -3 "%~dp0patcher.py" %*
+    ) else if exist "%~dp0agy-patcher.exe" (
+        "%~dp0agy-patcher.exe" %*
+    ) else if exist "%~dp0antigravity-patcher.exe" (
+        "%~dp0antigravity-patcher.exe" %*
+    ) else (
+        echo [!] Python or a local agy-patcher executable is required.
+        exit /b 1
+    )
 )
 if %ERRORLEVEL% neq 0 (
     echo.
