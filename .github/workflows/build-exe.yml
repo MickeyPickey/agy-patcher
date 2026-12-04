@@ -40,6 +40,9 @@ jobs:
           if ("${{ github.ref_type }}" -eq "tag" -and (./agy-patcher.exe --version) -ne "Antigravity Patcher v$expected") {
             throw "Executable version does not match release tag $expected"
           }
+          if ("${{ github.ref_type }}" -eq "tag" -and (Get-Content README.md -First 1) -ne "# Antigravity Patcher v$expected") {
+            throw "README version does not match release tag $expected"
+          }
 
       - name: Publish Release
         uses: softprops/action-gh-release@v2
