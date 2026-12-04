@@ -37,7 +37,7 @@ jobs:
         run: |
           ./agy-patcher.exe --help
           $expected = "${{ github.ref_name }}" -replace '^v', ''
-          if ("${{ github.ref_type }}" -eq "tag" -and -not ((./agy-patcher.exe --version) -match "\b$([regex]::Escape($expected))\b")) {
+          if ("${{ github.ref_type }}" -eq "tag" -and (./agy-patcher.exe --version) -ne "Antigravity Patcher v$expected") {
             throw "Executable version does not match release tag $expected"
           }
 

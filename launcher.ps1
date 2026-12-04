@@ -35,7 +35,7 @@ if ($python -and $tag) {
         & $python @pythonArgs -c "import ast,sys; ast.parse(open(sys.argv[1], encoding='utf-8').read())" $temp
         if ($LASTEXITCODE -ne 0) { throw 'Downloaded script failed syntax validation.' }
         $version = & $python @pythonArgs $temp --version
-        if ($LASTEXITCODE -ne 0 -or $version -notmatch ('\b' + [regex]::Escape($tag.TrimStart('v')) + '\b')) {
+        if ($LASTEXITCODE -ne 0 -or $version -ne "Antigravity Patcher $tag") {
             throw 'Downloaded script version does not match the release.'
         }
         Move-Item -LiteralPath $temp -Destination $script -Force
@@ -52,12 +52,12 @@ if ($tag) {
     if (Test-Path -LiteralPath $fallback) {
         try { $installedVersion = (& $fallback --version 2>$null | Out-String) } catch {}
     }
-    if ($installedVersion -notmatch ('\b' + [regex]::Escape($tag.TrimStart('v')) + '\b')) {
+    if ($installedVersion.Trim() -ne "Antigravity Patcher $tag") {
         $tempExe = Join-Path $dir ("fallback.{0}.exe" -f [guid]::NewGuid().ToString('N'))
         try {
             Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/$repo/releases/download/$tag/agy-patcher.exe" -OutFile $tempExe -TimeoutSec 60
             $version = & $tempExe --version
-            if ($LASTEXITCODE -ne 0 -or $version -notmatch ('\b' + [regex]::Escape($tag.TrimStart('v')) + '\b')) {
+            if ($LASTEXITCODE -ne 0 -or $version -ne "Antigravity Patcher $tag") {
                 throw 'Downloaded executable version does not match the release.'
             }
             Move-Item -LiteralPath $tempExe -Destination $fallback -Force

@@ -15,7 +15,7 @@ class WindowsLauncherTests(unittest.TestCase):
         shutil.copy(Path(__file__).resolve().parents[1] / "launcher.ps1", self.directory)
         self.fixture = self.directory / "release.py"
         self.fixture.write_text(
-            "import sys\nprint('Antigravity Patcher 1.6.1' if '--version' in sys.argv else 'RELEASE SCRIPT')\n",
+            "import sys\nprint('Antigravity Patcher v1.6.1' if '--version' in sys.argv else 'RELEASE SCRIPT')\n",
             encoding="utf-8",
         )
 
