@@ -14,6 +14,7 @@ import contextlib
 import functools
 import ctypes.util
 import datetime
+import errno
 import hashlib
 import json
 import os
@@ -35,7 +36,7 @@ if hasattr(sys.stdout, "reconfigure"):
 if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8")
 
-__version__ = "1.6.3"
+__version__ = "1.7.0"
 
 # Byte signatures (Exact length match is mandatory)
 SIG_REGION_FROM = b"ineligible"   # 10 bytes
@@ -68,6 +69,8 @@ class AppCategory:
     DESKTOP = "Antigravity (Desktop)"
     IDE = "Antigravity IDE"
     CLI = "Antigravity CLI (agy)"
+    VSCODE_EXTENSION = "VS Code extension"
+    IDE_EXTENSION = "Antigravity IDE extension"
 
 
 ALL_CATEGORIES = [
@@ -75,6 +78,7 @@ ALL_CATEGORIES = [
     AppCategory.IDE,
     AppCategory.CLI,
 ]
+EXTENSION_CATEGORIES = (AppCategory.VSCODE_EXTENSION, AppCategory.IDE_EXTENSION)
 
 
 def is_windows() -> bool:
@@ -258,6 +262,7 @@ LAYOUT_HOTKEY_MAP: Dict[str, str] = {
     "і": "DOWN", "І": "DOWN",
     "о": "DOWN", "О": "DOWN",
     "л": "UP",   "Л": "UP",
+    "к": "REFRESH", "К": "REFRESH",
 
     # Greek
     "θ": "QUIT", "Θ": "QUIT", ";": "QUIT",
@@ -357,7 +362,7 @@ class KeyReader:
             except Exception:
                 pass
 
-    def read_key(self) -> str:
+    def read_key(self, timeout: Optional[float] = None) -> str:
         """Read a single key or key sequence (handles arrow keys, layout independence)."""
         if self.is_win:
             if self.h_conin is not None and self.h_conin != -1:
@@ -368,6 +373,12 @@ class KeyReader:
                 MODIFIER_VKS = {0x10, 0x11, 0x12, 0x14, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5}
 
                 while True:
+                    if timeout is not None:
+                        ready = kernel32.WaitForSingleObject(wintypes.HANDLE(self.h_conin), int(timeout * 1000))
+                        if ready == 258:  # WAIT_TIMEOUT
+                            return ""
+                        if ready != 0:
+                            break
                     ok = kernel32.ReadConsoleInputW(
                         self.h_conin,
                         ctypes.byref(record),
@@ -413,6 +424,9 @@ class KeyReader:
                     if vk == 0x27:
                         return "RIGHT"
 
+                    if vk == 0x52:  # R
+                        return "REFRESH"
+
                     # Enter: VK 0x0D, SC 0x1C
                     if vk == 0x0D or sc == 0x1C or char in ("\r", "\n"):
                         return "ENTER"
@@ -430,6 +444,12 @@ class KeyReader:
 
             # Fallback to msvcrt if CONIN$ reading fails (e.g. mintty / Git Bash)
             import msvcrt
+            if timeout is not None:
+                deadline = time.monotonic() + timeout
+                while not msvcrt.kbhit():
+                    if time.monotonic() >= deadline:
+                        return ""
+                    time.sleep(0.01)
             ch = msvcrt.getwch()
             if ch in ("\x00", "\xe0"):
                 sub = msvcrt.getwch()
@@ -456,6 +476,8 @@ class KeyReader:
             old_settings = self.termios.tcgetattr(fd)
             try:
                 self.tty.setcbreak(fd)
+                if timeout is not None and not self.select.select([fd], [], [], timeout)[0]:
+                    return ""
                 b = os.read(fd, 1)
                 if not b:
                     return "QUIT"
@@ -1342,31 +1364,87 @@ class PatchResult:
         self.proxy_replaced = 0
         self.already_patched = False
         self.locked = False
+        self.unsupported = False
         self.error: Optional[str] = None
 
 
 
+_patch_locks = threading.local()
+
+
+class PatchBusyError(OSError):
+    """Another patch operation owns the target lock."""
+
+
+def _target_state_path(path: Path, suffix: str) -> Path:
+    key = hashlib.sha256(os.path.normcase(str(path.resolve())).encode("utf-8")).hexdigest()
+    return get_state_dir() / "locks" / (key + suffix)
+
+
+def _file_revision(path: Path) -> Tuple[int, int, int, int]:
+    st = path.stat()
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
+
+
+def _record_manual_patch(path: Path, revert: bool) -> None:
+    marker = _target_state_path(path, ".manual-revert")
+    if revert:
+        tmp = marker.with_suffix(f".{os.getpid()}.tmp")
+        try:
+            tmp.write_text(json.dumps(_file_revision(path)), encoding="utf-8")
+            os.replace(tmp, marker)
+        finally:
+            tmp.unlink(missing_ok=True)
+    else:
+        marker.unlink(missing_ok=True)
+
+
+def _watchdog_paused_for(path: Path) -> bool:
+    marker = _target_state_path(path, ".manual-revert")
+    try:
+        revision = json.loads(marker.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return False
+    if revision == list(_file_revision(path)):
+        return True
+    marker.unlink(missing_ok=True)
+    return False
+
+
 @contextlib.contextmanager
-def _target_lock(path: Path):
+def _target_lock(path: Path, timeout: float = 0):
     """Serialize patch writers across processes without locking the target itself."""
-    lock_dir = get_state_dir() / "locks"
-    lock_dir.mkdir(parents=True, exist_ok=True)
-    name = hashlib.sha256(os.path.normcase(str(path.resolve())).encode("utf-8")).hexdigest()
-    with (lock_dir / (name + ".lock")).open("a+b") as handle:
-        if is_windows():
-            import msvcrt
-            handle.seek(0, os.SEEK_END)
-            if handle.tell() == 0:
-                handle.write(b"0")
-                handle.flush()
-            handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    lock_path = _target_state_path(path, ".lock")
+    held = getattr(_patch_locks, "held", None)
+    if held is None:
+        held = _patch_locks.held = set()
+    if lock_path in held:
+        yield
+        return
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+b") as handle:
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                if is_windows():
+                    import msvcrt
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                    raise
+                if time.monotonic() >= deadline:
+                    raise PatchBusyError(f"Another patch operation is using {path.name}. Try again shortly.") from exc
+                time.sleep(0.1)
+        held.add(lock_path)
         try:
             yield
         finally:
+            held.remove(lock_path)
             if is_windows():
                 handle.seek(0)
                 msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
@@ -1382,13 +1460,14 @@ def _serialized_patch(func):
                 return func(path, *args, **kwargs)
         except OSError as exc:
             result = PatchResult(path)
-            result.locked = True
-            result.error = f"Patch lock unavailable: {exc}"
+            result.locked = isinstance(exc, PatchBusyError)
+            result.error = str(exc) if result.locked else f"Patch lock unavailable: {exc}"
             return result
     return wrapped
 
 
 # Machine-code signatures adapted from AvenCores Open AG Patcher,
+# The extension patch below also uses its GPL-3.0 backend retention rules.
 # https://github.com/trustybird/AvenCores-open-antigravity-patcher
 # commit b59258fbc2f4c397e3b752c5a9033b5185bd9641, GPL-3.0; see LICENSE.
 class Gate:
@@ -1597,16 +1676,15 @@ def machine_patch_status(path: Path, category: str) -> str:
         return "Not supported"
     try:
         data = path.read_bytes()
-        original = sum(len(list(g.sig.finditer(data))) for g in rules)
-        patched = sum(len(list(g.patched.finditer(data))) for g in rules)
-        if original and patched:
+        matches = [(g, m) for g in rules for m in g.sig.finditer(data)]
+        patched = any(g.patched.search(data) for g in rules)
+        if matches and patched:
             return "Partial or ambiguous"
         if patched:
             return "Applied"
-        matches = [(g, m) for g in rules for m in g.sig.finditer(data)]
         if _machine_matches_safe(matches, category):
             return "Available"
-        if original > 0:
+        if matches:
             return "Ambiguous"
         return "Unsupported build"
     except OSError as exc:
@@ -2324,7 +2402,7 @@ def disable_auto_patch() -> Tuple[bool, str]:
 
 
 def _get_watch_directories(root_path: Optional[Path] = None) -> List[Path]:
-    """Collect directories to monitor for binary updates."""
+    """Collect directories to monitor for binary and extension updates."""
     dirs: Set[Path] = set()
     for d in get_candidate_install_dirs():
         dirs.add(d)
@@ -2334,6 +2412,12 @@ def _get_watch_directories(root_path: Optional[Path] = None) -> List[Path]:
     if root_path and root_path.is_dir():
         dirs.add(root_path)
     cfg = load_config()
+    for path in _selected_watch_extensions(root_path, cfg.get("patch_selections", {})):
+        dirs.add(path.parent)
+        for parent in path.parents:
+            if parent.name.lower().startswith("google.google-antigravity-"):
+                dirs.add(parent.parent)
+                break
     for p_str in cfg.get("custom_paths", {}).values():
         p = Path(p_str)
         if p.is_file() and p.parent.is_dir():
@@ -2341,6 +2425,12 @@ def _get_watch_directories(root_path: Optional[Path] = None) -> List[Path]:
         elif p.is_dir():
             dirs.add(p)
     return sorted(dirs)
+
+
+def _is_patch_update_name(name: str) -> bool:
+    name = name.lower()
+    return (_is_candidate_filename(name) or name in ("extension.js", "extension.cjs")
+            or name.startswith("google.google-antigravity-"))
 
 
 class _WindowsDirWatcher:
@@ -2358,7 +2448,7 @@ class _WindowsDirWatcher:
                 t.start()
 
     def _has_relevant_change(self, buf: ctypes.Array, bytes_returned: int) -> bool:
-        """Return True if any FILE_NOTIFY_INFORMATION entry targets a candidate binary."""
+        """Return True if any change can affect a patch target."""
         if bytes_returned <= 0:
             return True
         raw = bytes(buf[:bytes_returned])
@@ -2369,7 +2459,7 @@ class _WindowsDirWatcher:
             name_end = name_start + name_len
             if name_end <= len(raw):
                 rel_name = raw[name_start:name_end].decode("utf-16-le", errors="ignore")
-                if _is_candidate_filename(Path(rel_name).name):
+                if _is_patch_update_name(Path(rel_name).name):
                     return True
             if next_offset == 0:
                 break
@@ -2521,7 +2611,7 @@ class _StatPollWatcher:
                 st = d.stat()
                 snap[d] = (getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)), st.st_size)
                 for item in d.iterdir():
-                    if _is_candidate_filename(item.name) or item.name.lower() == "bin":
+                    if _is_patch_update_name(item.name) or item.name.lower() == "bin":
                         ist = item.stat()
                         snap[item] = (getattr(ist, "st_mtime_ns", int(ist.st_mtime * 1e9)), ist.st_size)
             except Exception:
@@ -2562,8 +2652,26 @@ def _collect_all_watch_targets(root_path: Optional[Path] = None) -> List[Path]:
     return targets
 
 
+@_serialized_patch
+def _watchdog_patch(path: Path, selections: dict, ag_active: bool, extension: bool = False) -> List[PatchResult]:
+    if _watchdog_paused_for(path):
+        return []
+    if extension:
+        return [toggle_extension_patch(path, revert=False)]
+    category = classify_binary(path)
+    selection = selections.get(category, {})
+    results = []
+    if selection.get("region", True):
+        results.append(patch_file(path, region_only=True, allow_kill=False))
+    if ag_active and selection.get("proxy", ag_active):
+        results.append(patch_file(path, patch_proxy=True, proxy_only=True, allow_kill=False))
+    if selection.get("machine", False):
+        results.append(patch_machine(path, category))
+    return results
+
+
 def run_watch_loop(root_path: Optional[Path] = None, foreground: bool = True) -> None:
-    """Monitor Antigravity binaries and immediately patch updates non-disruptively."""
+    """Restore selected patches after binary or extension updates."""
     pid_path = get_pid_path()
     pid_path.parent.mkdir(parents=True, exist_ok=True)
     pid_path.write_text(str(os.getpid()), encoding="utf-8")
@@ -2585,13 +2693,12 @@ def run_watch_loop(root_path: Optional[Path] = None, foreground: bool = True) ->
     _watch_log(f"Watcher started (PID {os.getpid()}, backend={backend_name}).", echo=echo)
 
     locked_retries: Dict[Path, Tuple[float, float]] = {}  # path -> (next_try_ts, backoff_sec)
-    checked_cache: Dict[Path, Tuple[int, int, bool]] = {}
-    last_selections = [None]  # path -> (mtime_ns, size, ag_active)
+    checked_cache: Dict[Path, Tuple[Tuple[int, int, int, int], bool]] = {}
+    last_selections = [None]
 
-    def _stat_sig(path: Path, ag_active: bool) -> Optional[Tuple[int, int, bool]]:
+    def _stat_sig(path: Path, ag_active: bool) -> Optional[Tuple[Tuple[int, int, int, int], bool]]:
         try:
-            st = path.stat()
-            return (getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)), st.st_size, ag_active)
+            return _file_revision(path), ag_active
         except OSError:
             return None
 
@@ -2601,7 +2708,11 @@ def run_watch_loop(root_path: Optional[Path] = None, foreground: bool = True) ->
         if current_selections != last_selections[0]:
             checked_cache.clear()
             last_selections[0] = current_selections
-        targets = _collect_all_watch_targets(root_path)
+        extensions = _selected_watch_extensions(root_path, current_selections)
+        targets = list(dict.fromkeys([*_collect_all_watch_targets(root_path), *extensions]))
+        for stale in (checked_cache.keys() | locked_retries.keys()) - set(targets):
+            checked_cache.pop(stale, None)
+            locked_retries.pop(stale, None)
         patched_names: List[str] = []
         now = time.time()
 
@@ -2613,24 +2724,23 @@ def run_watch_loop(root_path: Optional[Path] = None, foreground: bool = True) ->
             if checked_cache.get(t) == sig:
                 continue
 
-            cfg = load_config()
-            selection = cfg.get("patch_selections", {}).get(classify_binary(t), {})
-            region = bool(selection.get("region", True))
-            proxy = bool(selection.get("proxy", ag_active)) and ag_active
-            results = []
-            if region:
-                results.append(patch_file(t, region_only=True, allow_kill=False))
-            if proxy:
-                results.append(patch_file(t, patch_proxy=True, proxy_only=True, allow_kill=False))
-            if selection.get("machine", False):
-                results.append(patch_machine(t, classify_binary(t)))
+            if t in locked_retries and now < locked_retries[t][0]:
+                continue
+            results = _watchdog_patch(t, current_selections, ag_active, extension=t in extensions)
+            if isinstance(results, PatchResult):
+                results = [results]
             errors = [r for r in results if r.error]
             if errors:
                 if any(r.locked for r in errors):
                     _, prev_backoff = locked_retries.get(t, (0.0, 1.0))
                     next_backoff = min(30.0, prev_backoff * 2.0)
                     locked_retries[t] = (now + next_backoff, next_backoff)
-                _watch_log(f"Patch error on {t}: {'; '.join(r.error for r in errors if r.error)}", echo=echo)
+                permanent = [r.error for r in errors if not r.locked]
+                if permanent:
+                    _watch_log(f"Patch error on {t}: {'; '.join(permanent)}", echo=echo)
+                if all(r.unsupported for r in errors):
+                    checked_cache[t] = sig
+                    locked_retries.pop(t, None)
             else:
                 locked_retries.pop(t, None)
                 new_sig = _stat_sig(t, ag_active)
@@ -2732,6 +2842,206 @@ class AppState:
                 self.apps[cat] = {"target": t, "status": st, "scanning": False}
             else:
                 self.apps[cat] = {"target": None, "status": None, "scanning": False}
+        extensions = find_antigravity_extensions(self.root_path)
+        for cat in EXTENSION_CATEGORIES:
+            target = extensions.get(cat)
+            status = None
+            if target:
+                try:
+                    status = _extension_patch(target.read_bytes())[0]
+                except OSError:
+                    status = "Read error"
+            self.apps[cat] = {"target": target, "extension_status": status}
+
+
+def find_antigravity_extensions(root: Optional[Path] = None) -> Dict[str, Path]:
+    """Find each host's newest Google Antigravity extension using its manifest."""
+    homes = [Path.home()] if is_windows() else _get_linux_home_dirs()
+    vscode_roots = [home / folder / "extensions" for home in homes for folder in
+                    (".vscode", ".vscode-insiders", ".vscode-oss", ".vscode-server", ".vscode-server-insiders")]
+    if os.environ.get("VSCODE_EXTENSIONS"):
+        vscode_roots.insert(0, Path(os.environ["VSCODE_EXTENSIONS"]).expanduser())
+    ide_roots = [root] if root else get_candidate_install_dirs()
+    if not root and sys.platform == "darwin":
+        ide_roots += [base / "Antigravity IDE.app" for base in (Path("/Applications"), Path.home() / "Applications")]
+    bundled_roots = [folder / relative for folder in ide_roots
+                     for relative in ("resources/app/extensions", "Contents/Resources/app/extensions")]
+    bundled_roots += [home / ".antigravity-ide" / "extensions" for home in homes]
+    groups = {
+        AppCategory.VSCODE_EXTENSION: [(parent, "google.google-antigravity*") for parent in vscode_roots],
+        AppCategory.IDE_EXTENSION: [(parent, pattern) for parent in bundled_roots
+                                    for pattern in ("agy", "antigravity", "google.google-antigravity*")],
+    }
+    found = {}
+    for category, roots in groups.items():
+        candidates = []
+        for parent, pattern in roots:
+            for directory in sorted(parent.glob(pattern)):
+                try:
+                    manifest = json.loads((directory / "package.json").read_text(encoding="utf-8-sig"))
+                    if not isinstance(manifest, dict) or manifest.get("publisher") != "google":
+                        continue
+                    if manifest.get("name") not in ("google-antigravity", "antigravity", "agy"):
+                        continue
+                    entry = manifest.get("main")
+                    if not isinstance(entry, str) or not entry:
+                        continue
+                    target = (directory / entry).resolve()
+                    if not target.suffix:
+                        target = target.with_suffix(".js")
+                    if not target.is_relative_to(directory.resolve()) or target.suffix not in (".js", ".cjs"):
+                        continue
+                    if category == AppCategory.IDE_EXTENSION and target.is_file():
+                        loader = (directory / "vscode" / "extension.js").resolve()
+                        if (loader.is_relative_to(directory.resolve()) and loader.is_file()
+                                and b'require("../vscode/extension.js")' in target.read_bytes()
+                                and target.parent == (directory / "dist").resolve()):
+                            target = loader
+                    if target.is_file():
+                        candidates.append((parse_version(str(manifest.get("version", ""))), target))
+                except (OSError, ValueError):
+                    continue
+        if candidates:
+            found[category] = max(candidates, key=lambda candidate: candidate[0])[1]
+    return found
+
+
+def _selected_watch_extensions(root: Optional[Path], selections: dict) -> List[Path]:
+    owners = {
+        AppCategory.IDE_EXTENSION: AppCategory.IDE,
+        AppCategory.VSCODE_EXTENSION: AppCategory.VSCODE_EXTENSION,
+    }
+    if not any(selections.get(owner, {}).get("keep_backend") for owner in owners.values()):
+        return []
+    return [path for category, path in find_antigravity_extensions(root).items()
+            if selections.get(owners[category], {}).get("keep_backend")]
+
+
+# Backend retention rules adapted from AvenCores Open AG Patcher (GPL-3.0).
+_EXT_INSTALL = re.compile(
+    rb"""outputChannel\s*\.\s*appendLine\s*\(\s*(['"])\[INSTALL\]\s*Checking Antigravity releases[^'"]*\1\s*\)\s*;"""
+)
+_EXT_CHANNEL = re.compile(
+    rb"const\s+isChannelChanged\s*=\s*manifestFetched\s*&&\s*lastInstalledUrl\s*!==\s*releaseBaseUrl\s*;"
+)
+_EXT_KEEP_BACKEND = (
+    b"{const __primary=options.targetPathOverride||getInstalledTargetPath();"
+    b"const __candidates=[__primary,"
+    b"(0,path_1.join)((0,path_1.dirname)(__primary),'antigravity'+((0,path_1.extname)(__primary)||''))];"
+    b"for(const __p of __candidates){if(__p&&await pathExists(__p)){"
+    b"outputChannel.appendLine('[INSTALL] Existing binary found at '+__p+'. "
+    b"Skipping version check and re-download.');return __p;}}}"
+)
+_EXT_KEEP_CHANNEL = b"const isChannelChanged = false;"
+_EXT_VALID_BACKEND = re.compile(
+    rb"const\s+existingValidVersion\s*=\s*await\s+verifyBinaryVersion"
+    rb"\(installPath,\s*exports\.MIN_AGY_VERSION,\s*outputChannel\);"
+)
+_EXT_REUSE_VALID = b"\n    if (existingValidVersion) { return installPath; } /* agy-patcher: keep backend */"
+_IDE_INSTALL_START = re.compile(
+    rb"let la=t!=null\?t:Ac\(\),ua=\(0,pa\.dirname\)\(la\);"
+    rb"(?=b\(await c\(gd\(ua,ta\)\)\)\|\|\(b\(await c\(Mc\(ua,m\)\)\),"
+    rb"b\(await c\(Pc\(ua,m,\{maxAgeMs:0\}\)\)\),b\(await c\(wd\(la,m,ta\)\)\)\);)"
+)
+_IDE_REUSE_VALID = (
+    b"/* agy-patcher: keep IDE backend */"
+    b"if(!B){const agyPatcherLocal=b(await c(dc(la,cb.MIN_AGY_VERSION,m)));"
+    b'if(agyPatcherLocal.valid===!0&&agyPatcherLocal.version){'
+    b'm.appendLine("[INSTALL] Keep backend: using the existing Antigravity backend.");'
+    b'H==null||H({cacheHit:!0,downloadReason:"up_to_date"});return la;}}'
+)
+
+
+def _extension_patch(data: bytes) -> Tuple[str, bytes]:
+    """Match a known installer layout before preparing the patch."""
+    if _IDE_REUSE_VALID in data:
+        original = data.replace(_IDE_REUSE_VALID, b"", 1)
+        if _IDE_REUSE_VALID in original:
+            return "Partial or ambiguous", data
+        if _extension_patch(original) == ("Available", data):
+            return "Applied", data
+        return "Partial or ambiguous", data
+    ide_anchors = list(_IDE_INSTALL_START.finditer(data))
+    if ide_anchors:
+        if len(ide_anchors) != 1 or b"cb.checkBinaryVersion=dc" not in data:
+            return "Ambiguous build", data
+        offset = ide_anchors[0].end()
+        if not re.search(rb"dc\(la,cb\.MIN_AGY_VERSION,\s*m,\{forceVersionCheck:B\}\)",
+                         data[offset:offset + 4096]):
+            return "Unsupported build", data
+        return "Available", data[:offset] + _IDE_REUSE_VALID + data[offset:]
+    installs = list(_EXT_INSTALL.finditer(data))
+    validated = list(_EXT_VALID_BACKEND.finditer(data))
+    channels = list(_EXT_CHANNEL.finditer(data))
+    if _EXT_REUSE_VALID in data:
+        applied = (len(validated) == len(channels) == len(installs) == 1
+                   and validated[0].end() < channels[0].start() < installs[0].start()
+                   and data.startswith(_EXT_REUSE_VALID, validated[0].end())
+                   and data.count(_EXT_REUSE_VALID) == 1)
+        return ("Applied" if applied else "Partial or ambiguous"), data
+    if _EXT_KEEP_BACKEND in data or _EXT_KEEP_CHANNEL in data:
+        applied = (len(installs) == 1 and data.startswith(_EXT_KEEP_BACKEND, installs[0].end())
+                   and data.count(_EXT_KEEP_CHANNEL) == 1 and not _EXT_CHANNEL.search(data))
+        return ("Applied" if applied else "Partial or ambiguous"), data
+    if len(installs) != 1 or len(channels) != 1:
+        return ("Ambiguous build" if len(installs) > 1 or len(channels) > 1 else "Unsupported build"), data
+    if validated:
+        if len(validated) != 1 or not validated[0].end() < channels[0].start() < installs[0].start():
+            return "Ambiguous build", data
+        offset = validated[0].end()
+        return "Available", data[:offset] + _EXT_REUSE_VALID + data[offset:]
+    patched = _EXT_CHANNEL.sub(_EXT_KEEP_CHANNEL, data)
+    if any(token not in data for token in (b"options.targetPathOverride", b"getInstalledTargetPath",
+                                           b"path_1.join", b"pathExists")):
+        return "Unsupported build", data
+    anchor = _EXT_INSTALL.search(patched)
+    return "Available", patched[:anchor.end()] + _EXT_KEEP_BACKEND + patched[anchor.end():]
+
+
+@_serialized_patch
+def toggle_extension_patch(path: Path, revert: Optional[bool] = None) -> PatchResult:
+    """Apply the extension patch or restore a backup matching the current file."""
+    result = PatchResult(path)
+    key = hashlib.sha256(os.path.normcase(str(path.resolve())).encode("utf-8")).hexdigest()
+    backup = get_state_dir() / "extension-patches" / f"{key}.bak"
+    tmp = path.with_suffix(f".{os.getpid()}.agtmp")
+    try:
+        data = path.read_bytes()
+        status, updated = _extension_patch(data)
+        if (status == "Applied" and revert is False) or (status == "Available" and revert is True):
+            result.already_patched = True
+            return result
+        if status == "Applied":
+            original = backup.read_bytes()
+            if _extension_patch(original) != ("Available", data):
+                raise ValueError("Backup does not match the installed extension")
+            updated = original
+        elif status == "Available":
+            backup.parent.mkdir(parents=True, exist_ok=True)
+            backup_tmp = backup.with_suffix(f".{os.getpid()}.tmp")
+            try:
+                backup_tmp.write_bytes(data)
+                os.replace(backup_tmp, backup)
+            finally:
+                backup_tmp.unlink(missing_ok=True)
+        else:
+            result.unsupported = True
+            result.error = status
+            return result
+        try:
+            tmp.write_bytes(updated)
+            shutil.copystat(path, tmp)
+            if path.read_bytes() != data:
+                result.locked = True
+                result.error = "Extension changed during patching. Try again shortly."
+                return result
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+    except (OSError, ValueError) as exc:
+        result.locked = getattr(exc, "winerror", None) in (32, 33)
+        result.error = str(exc)
+    return result
 
 
 def run_interactive_tui(root_path: Optional[Path] = None):
@@ -2743,150 +3053,291 @@ def run_interactive_tui(root_path: Optional[Path] = None):
     reader = KeyReader()
     state = AppState(root_path, auto_refresh=False)
 
-    items = [
-        {"type": "proxy_ag", "name": ENV_VAR_AG},
-        {"type": "proxy_https", "name": ENV_VAR_HTTPS},
-        {"type": "node_tls", "name": ENV_VAR_NODE_TLS},
-        {"type": "app", "category": AppCategory.DESKTOP},
-        {"type": "app", "category": AppCategory.IDE},
-        {"type": "app", "category": AppCategory.CLI},
-        {"type": "auto_patch", "name": "Auto-Patch Watchdog"},
-        {"type": "notifications", "name": "Watch Notifications"},
-        {"type": "patch_all", "title": "Patch All Detected Applications"},
-        {"type": "revert_all", "title": "Revert All Detected Applications"},
-        {"type": "refresh", "title": "Refresh Status"},
-        {"type": "exit", "title": "Exit"},
-    ]
-
+    expanded: Optional[str] = None
+    machine_status_cache: Dict[Tuple[Path, str], str] = {}
+    pending_scans: List[Tuple[Path, str]] = []
+    changed_selections: Set[str] = set()
+    active_scan: Optional[Tuple[Tuple[Path, str], subprocess.Popen, float]] = None
     selected_idx = 0
+    scroll_top = 0
+    feedback = ""
+    feedback_color = Colors.GRAY
 
-    def render_frame(activity_line: str = "") -> None:
-        """Render the TUI frame at top-left (0,0) with an optional activity footer line."""
-        term_height = shutil.get_terminal_size(fallback=(80, 24)).lines
-        compact = term_height < 32
+    def stop_scan() -> None:
+        nonlocal active_scan
+        if active_scan:
+            _, process, _ = active_scan
+            if process.poll() is None:
+                process.kill()
+            process.communicate()
+            active_scan = None
 
-        sep = "=" * 70
-        title = f"             {Colors.BOLD}Antigravity Patcher & Proxy Manager v{__version__}{Colors.RESET}"
-        buf = [sep, title, sep]
+    def queue_scans() -> None:
+        stop_scan()
+        machine_status_cache.clear()
+        pending_scans[:] = [(info["target"], cat) for cat, info in state.apps.items()
+                            if cat in ALL_CATEGORIES and info.get("target")]
+        machine_status_cache.update(dict.fromkeys(pending_scans, "Checking…"))
 
-        if not compact:
-            buf.append("")
-        buf.append(f"  {Colors.BOLD}--- [ ENVIRONMENT VARIABLES ] ---{Colors.RESET}")
-
-        # 0: AGY_U_PROXY
-        is_cur = (selected_idx == 0)
-        c_str = f"{Colors.CYAN}>{Colors.RESET} " if is_cur else "  "
-        ag_active = bool(state.ag_env)
-        badge = Colors.BADGE_ENABLED if ag_active else Colors.BADGE_DISABLED
-        t_col = f"{Colors.BOLD}{Colors.WHITE}" if is_cur else Colors.WHITE
-        ag_detail = f"  {state.ag_env}" if ag_active else ""
-        buf.append(f"{c_str}{t_col}{ENV_VAR_AG:<29}{Colors.RESET}: {badge}{ag_detail}")
-        if is_cur or not compact:
-            buf.append(f"    {Colors.GRAY}Isolated proxy env for patched backend binaries (language_server / agy hub){Colors.RESET}")
-
-        # 1: HTTPS_PROXY
-        is_cur = (selected_idx == 1)
-        c_str = f"{Colors.CYAN}>{Colors.RESET} " if is_cur else "  "
-        https_active = bool(state.https_env)
-        badge = Colors.BADGE_ENABLED if https_active else Colors.BADGE_DISABLED
-        t_col = f"{Colors.BOLD}{Colors.WHITE}" if is_cur else Colors.WHITE
-        https_detail = f"  {state.https_env}" if https_active else ""
-        buf.append(f"{c_str}{t_col}{ENV_VAR_HTTPS:<29}{Colors.RESET}: {badge}{https_detail}")
-        if is_cur or not compact:
-            buf.append(f"    {Colors.GRAY}Global proxy env for Electron UI, extensions, downloads (needed without TUN){Colors.RESET}")
-
-        # 2: NODE_TLS_REJECT_UNAUTHORIZED
-        is_cur = (selected_idx == 2)
-        c_str = f"{Colors.CYAN}>{Colors.RESET} " if is_cur else "  "
-        tls_active = (state.node_tls_env == "0")
-        badge = Colors.BADGE_ENABLED if tls_active else Colors.BADGE_DISABLED
-        t_col = f"{Colors.BOLD}{Colors.WHITE}" if is_cur else Colors.WHITE
-        tls_detail = f"  (value: {state.node_tls_env})" if state.node_tls_env is not None else ""
-        buf.append(f"{c_str}{t_col}{ENV_VAR_NODE_TLS:<29}{Colors.RESET}: {badge}{tls_detail}")
-        if is_cur or not compact:
-            buf.append(f"    {Colors.GRAY}Bypass expired internal TLS cert for 127.0.0.1 LS (applies to all Node apps){Colors.RESET}")
-
-        if not compact:
-            buf.append("")
-        buf.append(f"  {Colors.BOLD}--- [ BINARY PATCHES ] ---{Colors.RESET}")
-
-        # Apps: 3 (Desktop), 4 (IDE), 5 (CLI)
-        for idx, cat in enumerate([AppCategory.DESKTOP, AppCategory.IDE, AppCategory.CLI], start=3):
-            is_cur = (selected_idx == idx)
-            c_str = f"{Colors.CYAN}>{Colors.RESET} " if is_cur else "  "
-            t_col = f"{Colors.BOLD}{Colors.WHITE}" if is_cur else Colors.WHITE
-            app_info = state.apps.get(cat)
-            if app_info and app_info.get("scanning"):
-                buf.append(f"{c_str}{t_col}{cat:<29}{Colors.RESET}: {Colors.BADGE_SCANNING}")
-                if is_cur or not compact:
-                    buf.append(f"    {Colors.GRAY}Scanning installation directories...{Colors.RESET}")
-            elif not app_info or not app_info["target"]:
-                buf.append(f"{c_str}{t_col}{cat:<29}{Colors.RESET}: {Colors.BADGE_NOT_FOUND}")
-                if is_cur or not compact:
-                    buf.append(f"    {Colors.GRAY}Not found (press Space/Enter to specify custom path){Colors.RESET}")
+    def poll_scans() -> bool:
+        """Collect results without waiting and start the next read-only scan."""
+        nonlocal active_scan
+        updated = False
+        if active_scan:
+            key, process, deadline = active_scan
+            if process.poll() is None and time.monotonic() < deadline:
+                return False
+            if process.poll() is None:
+                stop_scan()
+                status = "Scan timed out"
             else:
-                st = app_info["status"]
-                b_badge = st["badge"] if st else Colors.BADGE_ERROR
-                sub_info = f"  Region: {st['region']} {Colors.GRAY}|{Colors.RESET} Custom proxy: {st['proxy']}" if st else ""
-                target_path = str(app_info["target"])
-                if cat == AppCategory.IDE and app_info["target"].name.lower() in ("agy.exe", "agy"):
-                    target_path = f"{target_path} (Backend Hub)"
-                buf.append(f"{c_str}{t_col}{cat:<29}{Colors.RESET}: {b_badge}{sub_info}")
-                if is_cur or not compact:
-                    buf.append(f"    {Colors.GRAY}{target_path}{Colors.RESET}")
+                stdout, _ = process.communicate()
+                status = stdout.strip() if process.returncode == 0 else "Scan failed"
+                active_scan = None
+            if machine_status_cache.get(key) == "Checking…":
+                machine_status_cache[key] = status or "Scan failed"
+                updated = True
+        while pending_scans and not active_scan:
+            key = pending_scans.pop(0)
+            if machine_status_cache.get(key) != "Checking…":
+                continue
+            path, category = key
+            try:
+                process = subprocess.Popen(
+                    get_self_launch_command() + ["--internal-machine-status", category, str(path)],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    env=_clean_subprocess_env(), encoding="utf-8",
+                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                )
+                active_scan = (key, process, time.monotonic() + 90)
+            except OSError:
+                machine_status_cache[key] = "Scan failed"
+                updated = True
+        return updated
 
-        if not compact:
-            buf.append("")
-        buf.append(f"  {Colors.BOLD}--- [ AUTO-PATCH & SETTINGS ] ---{Colors.RESET}")
+    def extension_info(category: str) -> dict:
+        if category == AppCategory.IDE:
+            return state.apps.get(AppCategory.IDE_EXTENSION, {})
+        if category == AppCategory.VSCODE_EXTENSION:
+            return state.apps.get(category, {})
+        return {}
 
-        # 6: Auto-Patch Watchdog
-        is_cur = (selected_idx == 6)
-        c_str = f"{Colors.CYAN}>{Colors.RESET} " if is_cur else "  "
-        t_col = f"{Colors.BOLD}{Colors.WHITE}" if is_cur else Colors.WHITE
-        if state.auto_patch:
-            ap_badge = Colors.BADGE_ENABLED
-            ap_detail = f"  (Running, PID {state.watcher_pid})" if state.watcher_pid else f"  {Colors.YELLOW}(Stopped){Colors.RESET}"
-        else:
-            ap_badge = Colors.BADGE_DISABLED
-            ap_detail = ""
-        buf.append(f"{c_str}{t_col}{'Auto-Patch Watchdog':<29}{Colors.RESET}: {ap_badge}{ap_detail}")
-        if is_cur or not compact:
-            buf.append(f"    {Colors.GRAY}Auto-patch binaries immediately after updates (log: {get_log_path()}){Colors.RESET}")
+    def can_expand(category: str) -> bool:
+        return bool(state.apps.get(category, {}).get("target") or extension_info(category).get("target"))
 
-        # 7: Watch Notifications
-        is_cur = (selected_idx == 7)
-        c_str = f"{Colors.CYAN}>{Colors.RESET} " if is_cur else "  "
-        t_col = f"{Colors.BOLD}{Colors.WHITE}" if is_cur else Colors.WHITE
-        nt_badge = Colors.BADGE_ENABLED if state.notifications else Colors.BADGE_DISABLED
-        buf.append(f"{c_str}{t_col}{'Watch Notifications':<29}{Colors.RESET}: {nt_badge}")
-        if is_cur or not compact:
-            buf.append(f"    {Colors.GRAY}Show OS desktop notification when an updated binary is auto-patched{Colors.RESET}")
+    def is_checking(category: str) -> bool:
+        target = state.apps.get(category, {}).get("target")
+        return bool(target and any(path == target and status == "Checking…"
+                                   for (path, _), status in machine_status_cache.items()))
 
-        if not compact:
-            buf.append("")
-        buf.append(f"  {Colors.BOLD}--- [ ACTIONS ] ---{Colors.RESET}")
-        for idx in [8, 9, 10, 11]:
-            item = items[idx]
-            is_cur = (selected_idx == idx)
-            c_str = f"{Colors.CYAN}>{Colors.RESET} " if is_cur else "  "
-            t_col = f"{Colors.CYAN}{Colors.BOLD}" if is_cur else Colors.WHITE
-            buf.append(f"{c_str}{t_col}{item['title']}{Colors.RESET}")
+    def menu_items() -> List[dict]:
+        """Build navigable rows for the current expanded applications."""
+        rows = [
+            {"type": "proxy_ag"}, {"type": "proxy_https"}, {"type": "node_tls"},
+        ]
+        for cat in (*ALL_CATEGORIES, AppCategory.VSCODE_EXTENSION):
+            rows.append({"type": "app", "category": cat})
+            if cat == expanded and cat in ALL_CATEGORIES and state.apps[cat].get("target"):
+                for patch_name in ("region", "machine", "proxy"):
+                    rows.append({"type": "patch_option", "category": cat, "patch": patch_name})
+            if cat == expanded and extension_info(cat).get("target"):
+                rows.append({"type": "patch_option", "category": cat, "patch": "keep_backend"})
+        rows.extend([
+            {"type": "auto_patch"}, {"type": "notifications"},
+        ])
+        return rows
 
-        # Dedicated status/activity footer slot above keybind hints
-        buf.append(activity_line)
-        buf.append("-" * 70)
-        buf.append("  [Up/Down] Navigate  |  [Space/Enter] Select  |  [Esc / Q] Exit")
+    def render_frame(activity_line: Optional[str] = None) -> None:
+        """Render the main screen without wrapping rows or jumping the viewport."""
+        nonlocal scroll_top
+        rows = menu_items()
+        cfg = load_config()
+        columns, terminal_height = shutil.get_terminal_size(fallback=(80, 24))
+        width = max(1, columns - 1)
+        lines: List[Tuple[Optional[int], str]] = []
 
+        def fit(value: str, limit: int) -> str:
+            value = re.sub(r"[\x00-\x1f\x7f]", " ", value)
+            return value if len(value) <= limit else value[:max(0, limit - 1)] + "…"
+
+        def section(title: str) -> None:
+            lines.append((None, f"{Colors.GRAY}{fit(title, width)}{Colors.RESET}"))
+
+        def highlight_applied(value: str, kind: str) -> str:
+            # Reset only the foreground so the focused row keeps its inverse style.
+            if kind == "app":
+                return " · ".join(
+                    f"{Colors.GREEN}{part.rstrip()}\033[39m{part[len(part.rstrip()):]}"
+                    if part.startswith("✓ ") else part
+                    for part in value.split(" · ")
+                )
+            if kind == "patch_option" and value.startswith("Applied"):
+                return f"{Colors.GREEN}Applied\033[39m{value[len('Applied'):]}"
+            return value
+
+        for idx, item in enumerate(rows):
+            kind = item["type"]
+            cat = item.get("category")
+            info = state.apps.get(cat, {}) if cat else {}
+            target = info.get("target")
+            st = info.get("status") or {}
+            selection = cfg.get("patch_selections", {}).get(cat, {})
+            status = ""
+            if kind == "proxy_ag":
+                section("PROXY & ENVIRONMENT")
+                label = f"{ENV_VAR_AG} address"
+                status = state.ag_env or "Not set"
+            elif kind == "proxy_https":
+                label = ENV_VAR_HTTPS
+                status = state.https_env or "Not set"
+            elif kind == "node_tls":
+                label = ENV_VAR_NODE_TLS
+                status = state.node_tls_env or "Not set"
+            elif kind == "app":
+                if cat == AppCategory.DESKTOP:
+                    section("APPLICATIONS")
+                marker = ("▾" if cat == expanded else "▸") if can_expand(cat) else "·"
+                label = f"{marker} {cat}"
+                if info.get("scanning"):
+                    status = "Scanning…"
+                elif not target:
+                    if can_expand(cat):
+                        status = "Backend not found"
+                        if extension_info(cat).get("extension_status") == "Applied":
+                            status += " · ✓ Keep backend"
+                    else:
+                        status = "Not found"
+                elif cat in EXTENSION_CATEGORIES:
+                    extension_status = info["extension_status"]
+                    status = "✓ Keep backend" if extension_status == "Applied" else extension_status
+                else:
+                    if st.get("error"):
+                        status = "Read error"
+                    else:
+                        machine_status = machine_status_cache.get((target, cat), "Not checked")
+                        applied = []
+                        if st.get("has_reg_mod"):
+                            applied.append("✓ Region")
+                        if st.get("has_prx_mod"):
+                            applied.append("✓ Proxy")
+                        if machine_status == "Applied":
+                            applied.append("✓ Machine")
+                        if extension_info(cat).get("extension_status") == "Applied":
+                            applied.append("✓ Keep backend")
+                        if machine_status == "Checking…":
+                            applied.append("Checking…")
+                        elif machine_status not in ("Applied", "Available", "Unsupported build", "Not supported",
+                                                     "Not supported on macOS (code signing)"):
+                            applied.append("Machine unchecked")
+                        if not applied and "[Unknown]" in st.get("region", ""):
+                            applied.append("Region unknown")
+                        status = " · ".join(applied) or "No patches"
+            elif kind == "patch_option":
+                if item["patch"] == "keep_backend":
+                    status = extension_info(cat)["extension_status"]
+                    mark = "-" if status not in ("Available", "Applied") else "x" if selection.get("keep_backend") else " "
+                    label = f"  [{mark}] Keep backend"
+                elif item["patch"] == "region":
+                    label = f"  [{'x' if selection.get('region', True) else ' '}] Region patch"
+                    status = "Applied" if st.get("has_reg_mod") else "Not applied"
+                    if "[Unknown]" in st.get("region", ""):
+                        status = "Unsupported build"
+                elif item["patch"] == "machine":
+                    status = machine_status_cache.get((target, cat), "Not checked")
+                    label = f"  [{'x' if selection.get('machine', False) else ' '}] Machine-code patch"
+                else:
+                    mark = '-' if not state.ag_env else 'x' if selection.get('proxy', True) else ' '
+                    label = f"  [{mark}] Use {ENV_VAR_AG}"
+                    status = "Applied" if st.get("has_prx_mod") else "Not applied"
+                    if not state.ag_env:
+                        status = "Applied · No address" if st.get("has_prx_mod") else "Set a proxy address"
+                    elif st.get("proxy_kind") == "foreign":
+                        status = "Other proxy patch"
+                    elif st.get("proxy_kind") == "unknown":
+                        status = "Unsupported build"
+                if st.get("error") and item["patch"] != "keep_backend":
+                    status = "Read error"
+            elif kind == "auto_patch":
+                section("AUTOMATION")
+                status = "Running" if state.watcher_pid else "Stopped" if state.auto_patch else "Off"
+                label = f"[{'x' if state.auto_patch else ' '}] Auto-Patch Watchdog"
+            elif kind == "notifications":
+                label = f"[{'x' if state.notifications else ' '}] Patch notifications"
+            detail_status = ""
+            if kind == "app" and status and len(label) + len(status) + 4 > width:
+                detail_status, status = status, ""
+            status_start = len(label) + 2
+            if status and width >= 32:
+                status_at = min(36, max(19, width * 3 // 5))
+                if kind == "app":
+                    status_at = min(status_at, width - len(status))
+                status_start = status_at - 2
+                content = f"{fit(label, status_at - 3):<{status_at - 2}}{fit(status, width - status_at)}"
+            else:
+                content = fit(f"{label}  {status}".rstrip(), max(1, width - 2))
+            is_focused = idx == selected_idx
+            if is_focused:
+                content = content.ljust(max(0, width - 2))
+            if status:
+                content = content[:status_start] + highlight_applied(content[status_start:], kind)
+            if is_focused:
+                row = f"\033[7m› {content}{Colors.RESET}"
+            else:
+                row = f"  {content}"
+            lines.append((idx, row))
+            if detail_status:
+                detail = highlight_applied(fit(detail_status, max(1, width - 4)), kind)
+                lines.append((None, f"    {detail}"))
+            if kind == "app" and cat == expanded:
+                paths = [target]
+                if cat == AppCategory.IDE:
+                    paths.append(extension_info(cat).get("target"))
+                indent = " " * min(4, width - 1)
+                path_width = width - len(indent)
+                for file_path in paths:
+                    if not file_path:
+                        continue
+                    path = re.sub(r"[\x00-\x1f\x7f]", " ", str(file_path))
+                    for offset in range(0, len(path), path_width):
+                        part = path[offset:offset + path_width]
+                        lines.append((None, f"{Colors.GRAY}{indent}{part}{Colors.RESET}"))
+
+        height = max(1, terminal_height - 4)
+        selected_line = next((i for i, (idx, _) in enumerate(lines) if idx == selected_idx), 0)
+        scroll_top = min(scroll_top, max(0, len(lines) - height), selected_line)
+        scroll_top = max(scroll_top, selected_line - height + 1)
+        visible = [line for _, line in lines[scroll_top:scroll_top + height]]
+        hint = "↑↓ Move  ←→ Details  Enter  R Refresh  Q Quit"
+        message = activity_line if activity_line is not None else feedback
+        focused = rows[min(selected_idx, len(rows) - 1)]
+        if focused["type"] == "patch_option":
+            hint = "↑↓ Move  Enter/Space Toggle  R Refresh  Q Quit"
+        if not message and focused.get("patch") == "keep_backend":
+            message = "Can skip automatic backend updates."
+        if focused["type"] == "app":
+            cat = focused["category"]
+            hint = ("Enter Apply/Revert  U Undo  R Refresh  Q Quit" if state.apps.get(cat, {}).get("target")
+                    else "Enter Set custom path  R Refresh  Q Quit")
+            if cat in EXTENSION_CATEGORIES and not state.apps.get(cat, {}).get("target"):
+                hint = "↑↓ Move  R Refresh  Q Quit"
+            elif can_expand(cat) and not state.apps.get(cat, {}).get("target"):
+                hint = "Enter Apply/Revert  U Undo  R Refresh  Q Quit"
+            if is_checking(cat):
+                hint = "Checking… Actions paused  R Refresh  Q Quit"
+        buf = [f"{Colors.BOLD}{fit(f'Antigravity Patcher  v{__version__}', width)}{Colors.RESET}"]
+        buf.extend(visible)
+        buf.append(f"{feedback_color}{fit(message, width)}{Colors.RESET}")
+        buf.append(f"{Colors.GRAY}{fit(hint, width)}{Colors.RESET}")
         move_cursor_home()
-        out_str = "\n".join([line + "\033[K" for line in buf]) + "\n\033[J"
-        sys.stdout.write(out_str)
+        sys.stdout.write("\n".join(line + "\033[K" for line in buf) + "\n\033[J")
         sys.stdout.flush()
 
     def run_with_spinner(
         initial_msg: str,
         task_fn: Callable[[Callable[[str], None]], Optional[Tuple[bool, str]]]
     ) -> None:
-        """Execute task_fn in a worker thread while animating the footer spinner, then flash completion."""
+        """Keep progress and the result visible in the footer."""
+        nonlocal feedback, feedback_color
         step_lock = threading.Lock()
         current_step = [initial_msg]
         outcome: List[Optional[Tuple[bool, str]]] = [None]
@@ -2901,6 +3352,7 @@ def run_interactive_tui(root_path: Optional[Path] = None):
             except Exception as exc:
                 outcome[0] = (False, f"Error: {exc}")
 
+        render_frame(initial_msg)
         t = threading.Thread(target=worker, daemon=True)
         t.start()
 
@@ -2909,75 +3361,99 @@ def run_interactive_tui(root_path: Optional[Path] = None):
             frame = SPINNER_FRAMES[frame_idx % len(SPINNER_FRAMES)]
             with step_lock:
                 msg = current_step[0]
-            render_frame(f"  {Colors.CYAN}[{frame}]{Colors.RESET} {msg}")
+            render_frame(f"{frame} {msg}")
             frame_idx += 1
             t.join(timeout=0.12)
 
         res = outcome[0]
         if res is not None:
             ok, done_msg = res
-            badge = f"{Colors.GREEN}[OK]{Colors.RESET}" if ok else f"{Colors.RED}[!]{Colors.RESET}"
-            render_frame(f"  {badge} {done_msg}")
-            time.sleep(0.4)
+            feedback_color = Colors.GREEN if ok else Colors.RED
+            feedback = done_msg
 
-    def run_app_patch_menu(category: str, target: Path) -> None:
-        """Edit a client's patch selection and explicitly apply or revert it."""
-        cfg = load_config()
-        selections = cfg.setdefault("patch_selections", {})
-        entry = selections.setdefault(category, {})
-        position = 0
-        message = ""
-        while True:
-            enabled = bool(entry.get("proxy", bool(state.ag_env)))
-            region = bool(entry.get("region", True))
-            machine = bool(entry.get("machine", False))
-            st = get_binary_status(target, ag_enabled=bool(state.ag_env))
-            lines = [
-                f"Antigravity Patcher - {category}", str(target), "",
-                f"[{'x' if region else ' '}] Region patch  {'Applied' if st.get('has_reg_mod') else 'Not applied'}",
-                f"[{'x' if machine else ' '}] Machine-code patch  {machine_patch_status(target, category)}",
-                f"[{'x' if enabled and state.ag_env else '-' if not state.ag_env else ' '}] Use {ENV_VAR_AG}  {'Applied' if st.get('has_prx_mod') else 'Not applied'}",
-                "Apply selected", "Revert selected", "Back",
-            ]
-            move_cursor_home()
-            sys.stdout.write("\n".join(line + "\033[K" for line in lines[:3]) + "\n" + "\n".join(("> " if i == position else "  ") + line + "\033[K" for i, line in enumerate(lines[3:])) + "\n" + message + "\033[K\n\033[J")
-            sys.stdout.flush()
-            key = reader.read_key()
-            if key == "UP":
-                position = (position - 1) % 6
-            elif key == "DOWN":
-                position = (position + 1) % 6
-            elif key == "QUIT":
-                return
-            elif key in ("SPACE", "ENTER"):
-                if position == 0:
-                    entry["region"] = not region
-                    message = "Selection saved." if save_config(cfg) else "Failed to save selection."
-                elif position == 1:
-                    entry["machine"] = not machine
-                    message = "Selection saved." if save_config(cfg) else "Failed to save selection."
-                elif position == 2:
-                    if not state.ag_env:
-                        message = "Set a proxy address first."
-                    else:
-                        entry["proxy"] = not enabled
-                        message = "Selection saved." if save_config(cfg) else "Failed to save selection."
-                elif position == 5:
-                    return
-                else:
-                    results = []
-                    revert = position == 4
-                    if region:
-                        results.append(patch_file(target, unpatch=revert, region_only=True))
-                    if enabled and (state.ag_env or revert):
-                        results.append(patch_file(target, unpatch=revert, patch_proxy=not revert, proxy_only=True))
-                    if machine:
-                        results.append(patch_machine(target, category, revert=revert))
-                    errors = [r.error for r in results if r.error]
-                    message = "; ".join(errors) if errors else ("Selected patches reverted." if revert else "Selected patches applied.")
-                    if not results:
-                        message = "No patches selected."
-                    state.refresh(sync_proxy=False)
+    def apply_or_revert_locked(cat: str, target: Optional[Path], progress: Callable[[str], None],
+                               force_revert: bool) -> Tuple[bool, str]:
+        selection = load_config().get("patch_selections", {}).get(cat, {})
+        extension = extension_info(cat)
+        extension_path = extension.get("target")
+        extension_status = _extension_patch(extension_path.read_bytes())[0] if extension_path else None
+        keep_backend = bool(selection.get("keep_backend") and extension_status in ("Applied", "Available"))
+        binary = target if cat in ALL_CATEGORIES else None
+        status = (get_binary_status(binary, ag_enabled=bool(state.ag_env), progress_cb=progress)
+                  if binary else {})
+        if status.get("error"):
+            return False, status["error"]
+        region = bool(binary and selection.get("region", True))
+        proxy = bool(binary and selection.get("proxy", bool(state.ag_env))
+                     and (state.ag_env or status["has_prx_mod"]))
+        machine = bool(binary and selection.get("machine", False))
+        machine_status = "Not supported"
+        if binary:
+            progress("Checking machine-code patch status…")
+            machine_status = machine_patch_status(binary, cat)
+            machine_status_cache[(binary, cat)] = machine_status
+            if machine_status.startswith("Error:"):
+                return False, machine_status
+        applied = (
+            bool(status.get("has_reg_mod")),
+            bool(status.get("has_prx_mod")),
+            machine_status in ("Applied", "Partial or ambiguous"),
+            extension_status in ("Applied", "Partial or ambiguous"),
+        )
+        selected = (region, proxy, machine, keep_backend)
+        if not any(applied) and not any(selected):
+            return False, "No patches selected or applied."
+        revert_all = force_revert or not any(selected) or (selected == applied and cat not in changed_selections)
+        desired = (False, False, False, False) if revert_all else selected
+        change_region, change_proxy, change_machine, change_extension = (
+            current != wanted for current, wanted in zip(applied, desired)
+        )
+
+        results = []
+        if change_region:
+            results.append(patch_file(binary, unpatch=not desired[0], region_only=True, progress_cb=progress))
+        if change_proxy:
+            results.append(patch_file(binary, unpatch=not desired[1], patch_proxy=desired[1],
+                                      proxy_only=True, progress_cb=progress))
+        if change_machine:
+            progress("Applying machine-code patch…" if desired[2] else "Reverting machine-code patch…")
+            result = patch_machine(binary, cat, revert=not desired[2])
+            results.append(result)
+            if not result.error:
+                machine_status_cache[(binary, cat)] = "Applied" if desired[2] else "Available"
+        if binary:
+            if revert_all and (not results or any(not result.error for result in results)):
+                _record_manual_patch(binary, revert=True)
+            elif not revert_all and all(not result.error for result in results):
+                _record_manual_patch(binary, revert=False)
+        if change_extension:
+            progress("Updating extension…")
+            result = toggle_extension_patch(extension_path, revert=not desired[3])
+            if not result.error:
+                _record_manual_patch(extension_path, revert=not desired[3])
+            results.append(result)
+        errors = [result.error for result in results if result.error]
+        if errors:
+            return False, "; ".join(errors)
+        message = "All patches reverted." if revert_all else "Selected patches applied."
+        if binary and revert_all and any(applied[:3]):
+            message += " Auto-patch paused for this file."
+        return True, message + (" Reload the host." if change_extension else "")
+
+    def apply_or_revert(cat: str, target: Optional[Path], progress: Callable[[str], None],
+                        force_revert: bool = False) -> Tuple[bool, str]:
+        with contextlib.ExitStack() as locks:
+            progress("Waiting for patch locks…")
+            if target and cat in ALL_CATEGORIES:
+                locks.enter_context(_target_lock(target, timeout=8))
+            extension_path = extension_info(cat).get("target")
+            if extension_path:
+                locks.enter_context(_target_lock(extension_path, timeout=8))
+            outcome = apply_or_revert_locked(cat, target, progress, force_revert)
+        if outcome[0]:
+            changed_selections.discard(cat)
+        state.refresh(progress_cb=progress, sync_proxy=False)
+        return outcome
 
     # Switch to alternate screen buffer and immediately render frame while scanning
     enter_alternate_screen()
@@ -2987,26 +3463,53 @@ def run_interactive_tui(root_path: Optional[Path] = None):
             "Initializing and scanning binaries...",
             lambda cb: (state.refresh(progress_cb=cb), (True, "Status scan complete."))[1]
         )
+        queue_scans()
 
         while True:
+            poll_scans()
+            items = menu_items()
+            selected_idx = min(selected_idx, len(items) - 1)
             render_frame()
 
             # Read key
             try:
-                key = reader.read_key()
+                while True:
+                    key = reader.read_key(timeout=0.15 if active_scan else None)
+                    if key or poll_scans():
+                        break
             except KeyboardInterrupt:
                 break
 
+            curr = items[selected_idx]
             if key in ("UP", "w", "W", "k", "K"):
                 selected_idx = (selected_idx - 1) % len(items)
             elif key in ("DOWN", "s", "S", "j", "J"):
                 selected_idx = (selected_idx + 1) % len(items)
             elif key in ("QUIT", "q", "Q"):
                 break
-            elif key in ("SPACE", "ENTER"):
-                curr = items[selected_idx]
-                t = curr["type"]
+            elif key in ("REFRESH", "r", "R"):
+                def _refresh(cb: Callable[[str], None]) -> Tuple[bool, str]:
+                    state.refresh(progress_cb=cb)
+                    return True, "Status refreshed."
 
+                run_with_spinner("Refreshing status...", _refresh)
+                queue_scans()
+                updated_items = menu_items()
+                if curr in updated_items:
+                    selected_idx = updated_items.index(curr)
+                elif curr.get("category"):
+                    selected_idx = updated_items.index({"type": "app", "category": curr["category"]})
+            elif key == "LEFT" and expanded and curr.get("category") == expanded:
+                selected_idx = next(i for i, item in enumerate(items)
+                                    if item["type"] == "app" and item["category"] == expanded)
+                expanded = None
+            elif key in ("SPACE", "ENTER") or (
+                key == "RIGHT" and curr["type"] == "app"
+                and curr["category"] != expanded and can_expand(curr["category"])
+            ) or (
+                key in ("u", "U") and curr["type"] == "app" and can_expand(curr["category"])
+            ):
+                t = curr["type"]
                 if t == "proxy_ag":
                     reader.flush()
                     set_cursor_visible(True)
@@ -3067,9 +3570,19 @@ def run_interactive_tui(root_path: Optional[Path] = None):
                 elif t == "app":
                     cat = curr["category"]
                     app_data = state.apps.get(cat)
-                    if app_data and app_data["target"]:
-                        run_app_patch_menu(cat, app_data["target"])
-                    else:
+                    if key == "RIGHT":
+                        expanded = cat
+                        selected_idx = menu_items().index(curr)
+                        # Make room for the paths and options directly below the header.
+                        scroll_top = sys.maxsize
+                    elif can_expand(cat):
+                        if key in ("ENTER", "u", "U"):
+                            if is_checking(cat):
+                                continue
+                            run_with_spinner("Processing selected patches…",
+                                             lambda cb: apply_or_revert(cat, (app_data or {}).get("target"), cb,
+                                                                        force_revert=key != "ENTER"))
+                    elif key == "ENTER" and cat not in EXTENSION_CATEGORIES:
                         # Prompt user for custom path if not found
                         reader.flush()
                         set_cursor_visible(True)
@@ -3106,6 +3619,24 @@ def run_interactive_tui(root_path: Optional[Path] = None):
 
                             run_with_spinner("Locating custom binary...", _custom_patch)
 
+                elif t == "patch_option" and key in ("SPACE", "ENTER"):
+                    cat = curr["category"]
+                    patch_name = curr["patch"]
+                    if patch_name == "proxy" and not state.ag_env:
+                        run_with_spinner("Checking proxy...", lambda cb: (False, "Set a proxy address first."))
+                    elif patch_name == "keep_backend" and extension_info(cat)["extension_status"] not in ("Available", "Applied"):
+                        continue
+                    else:
+                        cfg = load_config()
+                        entry = cfg.setdefault("patch_selections", {}).setdefault(cat, {})
+                        default = patch_name == "region" or (patch_name == "proxy" and bool(state.ag_env))
+                        entry[patch_name] = not bool(entry.get(patch_name, default))
+                        if save_config(cfg):
+                            changed_selections.add(cat)
+                            feedback, feedback_color = "Selection saved.", Colors.GREEN
+                        else:
+                            feedback, feedback_color = "Failed to save selection.", Colors.RED
+
                 elif t == "auto_patch":
                     if state.auto_patch:
                         def _disable_auto(cb: Callable[[str], None]) -> Tuple[bool, str]:
@@ -3133,40 +3664,14 @@ def run_interactive_tui(root_path: Optional[Path] = None):
                         return ok, (f"Watch notifications {state_str}." if ok else "Failed to save notification setting.")
                     run_with_spinner("Updating notification setting...", _toggle_notify)
 
-                elif t in ("patch_all", "revert_all"):
-                    def _bulk(cb: Callable[[str], None]) -> Tuple[bool, str]:
-                        cfg_bulk = load_config()
-                        results = []
-                        seen = set()
-                        revert = t == "revert_all"
-                        for cat, info in state.apps.items():
-                            target = info.get("target")
-                            if not target or target in seen:
-                                continue
-                            seen.add(target)
-                            selection = cfg_bulk.get("patch_selections", {}).get(cat, {})
-                            if selection.get("region", True):
-                                results.append(patch_file(target, unpatch=revert, region_only=True, progress_cb=cb))
-                            if (state.ag_env or revert) and selection.get("proxy", bool(state.ag_env)):
-                                results.append(patch_file(target, unpatch=revert, patch_proxy=not revert, proxy_only=True, progress_cb=cb))
-                            if selection.get("machine", False):
-                                results.append(patch_machine(target, cat, revert=revert))
-                        state.refresh(progress_cb=cb, sync_proxy=False)
-                        errors = [r.error for r in results if r.error]
-                        if not results:
-                            return False, "No selected patches found."
-                        return not errors, ("; ".join(errors) if errors else f"Processed {len(results)} selected patches.")
-                    run_with_spinner("Processing selected patches...", _bulk)
-
-                elif t == "refresh":
-                    run_with_spinner(
-                        "Refreshing status...",
-                        lambda cb: (state.refresh(progress_cb=cb), (True, "Status refreshed."))[1]
-                    )
-
-                elif t == "exit":
-                    break
+                if t != "app":
+                    updated_items = menu_items()
+                    if curr in updated_items:
+                        selected_idx = updated_items.index(curr)
+                    elif curr.get("category"):
+                        selected_idx = updated_items.index({"type": "app", "category": curr["category"]})
     finally:
+        stop_scan()
         leave_alternate_screen()
 
 
@@ -3175,6 +3680,9 @@ def run_interactive_tui(root_path: Optional[Path] = None):
 # ============================================================================
 
 def main():
+    if len(sys.argv) == 4 and sys.argv[1] == "--internal-machine-status":
+        print(machine_patch_status(Path(sys.argv[3]), sys.argv[2]))
+        return
     if len(sys.argv) == 1:
         run_interactive_tui()
         return
@@ -3539,30 +4047,40 @@ def main():
     action_text = "Reverting" if args.unpatch else "Patching"
     print(f"\n[*] {action_text} {args.target.upper()} ({len(selected_targets)} files)...")
 
-    for t in selected_targets:
-        sp = CliSpinner(f"{action_text} {t.name}...").start()
+    def run_selected_patches(t: Path, progress: Callable[[str], None]) -> List[PatchResult]:
         if args.patches:
             outcomes = []
             if "region" in args.patches:
-                outcomes.append(patch_file(t, unpatch=args.unpatch, region_only=True, progress_cb=sp.update))
+                outcomes.append(patch_file(t, unpatch=args.unpatch, region_only=True, progress_cb=progress))
             if "proxy" in args.patches:
                 if not ag_active and not args.unpatch:
                     failure = PatchResult(t)
                     failure.error = "Set AGY_U_PROXY before applying the proxy patch"
                     outcomes.append(failure)
                 else:
-                    outcomes.append(patch_file(t, unpatch=args.unpatch, patch_proxy=not args.unpatch, proxy_only=True, progress_cb=sp.update))
+                    outcomes.append(patch_file(t, unpatch=args.unpatch, patch_proxy=not args.unpatch,
+                                               proxy_only=True, progress_cb=progress))
             if "machine" in args.patches:
                 category = {"cli": AppCategory.CLI, "ide": AppCategory.IDE, "desktop": AppCategory.DESKTOP}.get(args.target, classify_binary(t))
                 outcomes.append(patch_machine(t, category, revert=args.unpatch))
-            failures = [r.error for r in outcomes if r.error]
-            res = next((r for r in outcomes if r.error), outcomes[0])
-            if failures:
-                res.error = "; ".join(failures)
-            elif any(not r.already_patched for r in outcomes):
-                res.already_patched = False
-        else:
-            res = patch_file(t, unpatch=args.unpatch, patch_proxy=ag_active, progress_cb=sp.update)
+            return outcomes
+        return [patch_file(t, unpatch=args.unpatch, patch_proxy=ag_active, progress_cb=progress)]
+
+    for t in selected_targets:
+        sp = CliSpinner(f"{action_text} {t.name}...").start()
+        try:
+            with _target_lock(t, timeout=8):
+                outcomes = run_selected_patches(t, sp.update)
+                successes = [result for result in outcomes if not result.error]
+                if (args.unpatch and successes) or len(successes) == len(outcomes):
+                    _record_manual_patch(t, revert=args.unpatch)
+            failures = [result.error for result in outcomes if result.error]
+            res = outcomes[0]
+            res.error = "; ".join(failures) if failures else None
+            res.already_patched = all(result.already_patched for result in outcomes)
+        except OSError as exc:
+            res = PatchResult(t)
+            res.error = str(exc)
         sp.finish(
             f"{t.name}: {'Failed' if res.error else 'Done'}",
             ok=(res.error is None)

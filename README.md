@@ -1,4 +1,4 @@
-# Antigravity Patcher v1.6.3
+# Antigravity Patcher v1.7.0
 
 [Русский](#русский) | [English](#english)
 
@@ -28,11 +28,11 @@ curl -fsSL https://raw.githubusercontent.com/MickeyPickey/agy-patcher/main/run.s
 
 Локальный `patch.bat` запускает расположенный рядом `patcher.py`, если установлен Python; `patch.sh` запускает его через Python 3. Установленная команда проверяет последний опубликованный релиз и использует сохранённую копию при отсутствии сети. В Windows при отсутствии Python используется EXE из релиза.
 
-Навигация: `↑`/`↓`, переключить: `Space`/`Enter`, выход: `Q`.
+Навигация: `↑`/`↓`, раскрыть или свернуть приложение: `→`/`←`, обновить статусы: `R`, выход: `Q`.
 
-1. **Прокси (если нет VPN в TUN-режиме):** включите `AGY_U_PROXY` (для бекенда) и при необходимости `HTTPS_PROXY` (для входа и UI).
-2. **Патч:** выберите `Patch All Detected Applications` (или нужные приложения по отдельности).
-3. **Авто-патчинг после обновлений:** включите `Auto-Patch Watchdog` (и `Watch Notifications` по желанию).
+1. **Прокси (если нет VPN в TUN-режиме):** задайте адрес `AGY_U_PROXY` для backend и при необходимости настройте `HTTPS_PROXY` для входа и интерфейса.
+2. **Патчи:** раскройте приложение и выберите патчи через `Space` или `Enter`. Нажмите `Enter` на строке приложения, чтобы применить выбранный набор. Если набор уже применён, `Enter` откатит его. `U` откатывает все патчи этого приложения независимо от чекбоксов.
+3. **Авто-патчинг после обновлений:** включите `Auto-Patch Watchdog` (и `Patch notifications` по желанию). Он восстанавливает выбранные патчи, включая `Keep backend` для совместимых расширений.
 4. **Если чат не отвечает из-за TLS (`certificate has expired`):** включите `NODE_TLS_REJECT_UNAUTHORIZED`.
 
 ### Основные команды CLI
@@ -75,11 +75,11 @@ curl -fsSL https://raw.githubusercontent.com/MickeyPickey/agy-patcher/main/run.s
 
 The local `patch.bat` runs the adjacent `patcher.py` when Python is available; `patch.sh` runs it using Python 3. The installed command checks the latest published release and uses its cached copy when offline. On Windows, the release executable is used if Python is unavailable.
 
-Controls: `↑`/`↓` navigate, `Space`/`Enter` toggle, `Q` quit.
+Controls: `↑`/`↓` navigate, `→`/`←` expand or collapse an app, `R` refresh, `Q` quit.
 
-1. **Proxy (if not using TUN VPN):** enable `AGY_U_PROXY` (backend) and `HTTPS_PROXY` (sign-in / Electron UI) if needed.
-2. **Patch:** select `Patch All Detected Applications` (or toggle apps individually).
-3. **Auto-patch updates:** enable `Auto-Patch Watchdog` (and `Watch Notifications` if desired).
+1. **Proxy (if not using TUN VPN):** set the `AGY_U_PROXY` address for the backend and configure `HTTPS_PROXY` for sign-in and the UI if needed.
+2. **Patches:** expand an app and use `Space` or `Enter` to select patches. Press `Enter` on the app row to apply the selected set or revert it if it is already applied. Press `U` to revert all patches for the app regardless of checkbox selection.
+3. **Auto-patch updates:** enable `Auto-Patch Watchdog` and optionally `Patch notifications`. The watchdog restores selected patches, including `Keep backend` for compatible extensions.
 4. **Expired local TLS (`certificate has expired`):** enable `NODE_TLS_REJECT_UNAUTHORIZED`.
 
 ### Essential CLI Commands
